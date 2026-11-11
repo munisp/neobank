@@ -271,7 +271,10 @@ class BehaviorIntelligenceService:
     async def _emit(self, event_type: str, payload: Dict[str, Any]) -> None:
         try:
             from app.services.feature_integration import publish_feature_event
-            await publish_feature_event(event_type, payload)
+            await publish_feature_event(
+                event_type, aggregate_id=payload.get("user_id", "unknown"),
+                aggregate_type="behavior", payload=payload,
+                user_id=payload.get("user_id"))
         except Exception as exc:  # bus down must never break intelligence
             logger.debug("behavior event emit skipped: %s", exc)
 

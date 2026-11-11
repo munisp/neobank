@@ -92,7 +92,9 @@ class ReconciliationService:
         self.runs.append(run)
         try:
             from app.services.feature_integration import publish_feature_event
-            await publish_feature_event("ReconciliationRunCompleted", run)
+            await publish_feature_event(
+                "ReconciliationRunCompleted", aggregate_id=run["run_id"],
+                aggregate_type="reconciliation", payload=run)
         except Exception as exc:
             logger.debug("reconciliation event emit skipped: %s", exc)
         return run

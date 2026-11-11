@@ -29,70 +29,77 @@ logger = structlog.get_logger()
 
 
 class TigerBeetleClient:
-    """Client for TigerBeetle accounting system integration"""
-    
+    """CONSOLIDATED adapter — delegates to the canonical singleton client in
+    app.infrastructure.tigerbeetle_client (binary protocol, two-phase
+    transfers, constraints, reconciliation lookups). The previous
+    implementation spoke ad-hoc HTTP to TIGERBEETLE_URL and diverged in
+    semantics; this shim preserves the async dict-based call sites below
+    while ensuring one client generation platform-wide."""
+
     def __init__(self):
-        self.base_url = settings.TIGERBEETLE_URL
-        self.timeout = 10.0
-    
+        from app.infrastructure.tigerbeetle_client import tigerbeetle_client
+        self._tb = tigerbeetle_client
+
     async def create_account(self, account_data: Dict[str, Any]) -> Dict[str, Any]:
-        """Create account in TigerBeetle"""
+        """Create account in TigerBeetle (binary protocol)."""
+        import uuid as _uuid
+        from app.infrastructure.tigerbeetle_client import uuid_to_u128, string_to_u128
+        raw_id = account_data.get("id", "")
         try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                response = await client.post(
-                    f"{self.base_url}/accounts",
-                    json=account_data
-                )
-                response.raise_for_status()
-                return response.json()
-        except httpx.RequestError as e:
-            logger.error("TigerBeetle request failed", error=str(e))
-            raise
-        except httpx.HTTPStatusError as e:
-            logger.error("TigerBeetle HTTP error", status_code=e.response.status_code)
-            raise
-    
+            account_id = uuid_to_u128(_uuid.UUID(str(raw_id)))
+        except (ValueError, AttributeError):
+            account_id = string_to_u128(str(raw_id))
+        code = account_data.get("code", 1)
+        code_val = getattr(code, "value", code)
+        try:
+            code_val = int(code_val) if str(code_val).isdigit() else hash(str(code_val)) % 1000 + 1
+        except (TypeError, ValueError):
+            code_val = 1
+        ok = self._tb.create_account(
+            account_id=account_id,
+            ledger=int(account_data.get("ledger", 1)),
+            code=code_val,
+        )
+        if not ok and not self._tb.is_available():
+            raise TigerBeetleUnavailableError("TigerBeetle ledger is unavailable.")
+        return {"id": str(account_id)}
+
     async def get_account_balance(self, account_id: str) -> Dict[str, Any]:
-        """Get account balance from TigerBeetle"""
+        """Get balance from TigerBeetle (source of truth)."""
+        from decimal import Decimal as _D
         try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                response = await client.get(
-                    f"{self.base_url}/accounts/{account_id}/balance"
-                )
-                response.raise_for_status()
-                return response.json()
-        except httpx.RequestError as e:
-            logger.error("TigerBeetle balance request failed", error=str(e))
-            # In production, TigerBeetle is required - raise the error
+            aid = int(str(account_id))
+        except ValueError:
+            from app.infrastructure.tigerbeetle_client import string_to_u128
+            aid = string_to_u128(str(account_id))
+        details = self._tb.get_account_details(aid)
+        if details is None:
             if settings.ENVIRONMENT == "production":
                 raise TigerBeetleUnavailableError(
-                    "TigerBeetle ledger is unavailable. Cannot retrieve account balance."
-                )
-            # In development, log warning and return cached/database balance
-            logger.warning(
-                "TigerBeetle unavailable in development mode, using database balance",
-                account_id=account_id
-            )
+                    "TigerBeetle ledger is unavailable. Cannot retrieve account balance.")
             raise TigerBeetleUnavailableError(
-                "TigerBeetle unavailable - balance will be fetched from database"
-            )
-    
-    async def update_account_balance(self, account_id: str, amount: Decimal, transaction_id: str) -> Dict[str, Any]:
-        """Update account balance in TigerBeetle"""
+                "TigerBeetle unavailable - balance will be fetched from database")
+        return details  # {"balance": Decimal, "available_balance": Decimal, ...}
+
+    async def update_account_balance(self, account_id: str, amount: Decimal,
+                                     transaction_id: str) -> Dict[str, Any]:
+        """Post a balance-affecting transfer against the clearing account."""
+        from app.infrastructure.tigerbeetle_client import string_to_u128, AccountCode
         try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                response = await client.post(
-                    f"{self.base_url}/accounts/{account_id}/balance",
-                    json={
-                        "amount": float(amount),
-                        "transaction_id": transaction_id
-                    }
-                )
-                response.raise_for_status()
-                return response.json()
-        except httpx.RequestError as e:
-            logger.error("TigerBeetle balance update failed", error=str(e))
-            raise
+            aid = int(str(account_id))
+        except ValueError:
+            aid = string_to_u128(str(account_id))
+        clearing = string_to_u128("system:clearing")
+        cents = self._tb.to_cents(abs(amount))
+        debit, credit = (clearing, aid) if amount >= 0 else (aid, clearing)
+        err = self._tb.create_transfer(
+            transfer_id=self._tb.generate_transfer_id(transaction_id),
+            debit_account_id=debit, credit_account_id=credit,
+            amount=cents, ledger=1, code=AccountCode.CUSTOMER,
+        )
+        if err:
+            raise TigerBeetleUnavailableError(f"TigerBeetle transfer failed: {err}")
+        return {"posted": True, "transaction_id": transaction_id}
 
 
 class AccountService:

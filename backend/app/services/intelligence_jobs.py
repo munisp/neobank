@@ -87,10 +87,12 @@ class IntelligenceJobs:
 
         try:
             from app.services.feature_integration import publish_feature_event
-            await publish_feature_event("IntelligenceSweepCompleted", {
-                "sweep_id": sweep["sweep_id"], "ok": sweep["ok"],
-                "steps": {k: ("error" if "error" in v else "ok")
-                          for k, v in sweep["steps"].items()}})
+            await publish_feature_event(
+                "IntelligenceSweepCompleted", aggregate_id=sweep["sweep_id"],
+                aggregate_type="intelligence", payload={
+                    "sweep_id": sweep["sweep_id"], "ok": sweep["ok"],
+                    "steps": {k: ("error" if "error" in v else "ok")
+                              for k, v in sweep["steps"].items()}})
         except Exception as exc:  # noqa: BLE001
             logger.debug("sweep event emit skipped: %s", exc)
         return sweep

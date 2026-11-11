@@ -46,9 +46,15 @@ async def publish_feature_event(
     payload: Dict[str, Any],
     user_id: Optional[str] = None,
     topic: Optional[str] = None,
+    tb_transfer_id: Optional[str] = None,
 ) -> bool:
     """Emit a domain event on the backbone bus, mirror via Dapr pub/sub
-    (Kafka) for Go/Rust consumers, and index into OpenSearch. Never raises."""
+    (Kafka) for Go/Rust consumers, and index into OpenSearch. Never raises.
+
+    tb_transfer_id stitches the event to its TigerBeetle transfer so any
+    business event can be traced to the ledger movement (and vice versa)."""
+    if tb_transfer_id:
+        payload = {**payload, "tb_transfer_id": tb_transfer_id}
     ok = True
     try:
         from app.services.platform_integration import get_platform_integration
@@ -85,67 +91,99 @@ async def publish_feature_event(
 # TigerBeetle — escrow ledger postings
 # ============================================================================
 
+def _post_with_outbox(intent: str, payload: Dict[str, Any],
+                      poster) -> Dict[str, Any]:
+    """Run a ledger posting; on failure queue it in the outbox so the
+    Postgres/TB dual-write seam self-heals instead of silently diverging."""
+    result = poster()
+    if not result.get("posted"):
+        try:
+            from app.services.ledger_consistency_service import ledger_consistency_service
+            entry_id = ledger_consistency_service.enqueue_on_failure(
+                intent=intent, payload=payload, poster=poster,
+                first_error=result.get("reason", "unknown"))
+            result["outbox_entry_id"] = entry_id
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("ledger.outbox_enqueue_failed", error=str(exc))
+    return result
+
+
 def post_escrow_funding(*, buyer_user_id: str, amount: Decimal,
                         escrow_id: str) -> Dict[str, Any]:
     """Buyer wallet → escrow holding system account."""
-    try:
-        from app.services.platform_integration import get_platform_integration
-        pi = get_platform_integration()
-        pi.ensure_system_account("escrow_holding")
-        return pi.post_transfer(
-            debit_user=buyer_user_id, credit_system="escrow_holding",
-            amount=amount, ledger=Ledger.ESCROW_HOLDING,
-            code=TransferCode.ESCROW_FUND,
-            reference=f"escrow-fund:{escrow_id}:{buyer_user_id}")
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("ledger.escrow_fund_failed", error=str(exc))
-        return {"posted": False, "reason": str(exc)}
+    def _do() -> Dict[str, Any]:
+        try:
+            from app.services.platform_integration import get_platform_integration
+            pi = get_platform_integration()
+            pi.ensure_system_account("escrow_holding")
+            return pi.post_transfer(
+                debit_user=buyer_user_id, credit_system="escrow_holding",
+                amount=amount, ledger=Ledger.ESCROW_HOLDING,
+                code=TransferCode.ESCROW_FUND,
+                reference=f"escrow-fund:{escrow_id}:{buyer_user_id}")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("ledger.escrow_fund_failed", error=str(exc))
+            return {"posted": False, "reason": str(exc)}
+    return _post_with_outbox("escrow_funding",
+                             {"escrow_id": escrow_id, "buyer": buyer_user_id,
+                              "amount": str(amount)}, _do)
 
 
 def post_escrow_distribution(*, seller_user_id: str, amount: Decimal,
                              escrow_id: str) -> Dict[str, Any]:
     """Escrow holding → seller wallet."""
-    try:
-        from app.services.platform_integration import get_platform_integration
-        return get_platform_integration().post_transfer(
-            debit_system="escrow_holding", credit_user=seller_user_id,
-            amount=amount, ledger=Ledger.ESCROW_HOLDING,
-            code=TransferCode.ESCROW_RELEASE,
-            reference=f"escrow-release:{escrow_id}:{seller_user_id}")
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("ledger.escrow_release_failed", error=str(exc))
-        return {"posted": False, "reason": str(exc)}
+    def _do() -> Dict[str, Any]:
+        try:
+            from app.services.platform_integration import get_platform_integration
+            return get_platform_integration().post_transfer(
+                debit_system="escrow_holding", credit_user=seller_user_id,
+                amount=amount, ledger=Ledger.ESCROW_HOLDING,
+                code=TransferCode.ESCROW_RELEASE,
+                reference=f"escrow-release:{escrow_id}:{seller_user_id}")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("ledger.escrow_release_failed", error=str(exc))
+            return {"posted": False, "reason": str(exc)}
+    return _post_with_outbox("escrow_distribution",
+                             {"escrow_id": escrow_id, "seller": seller_user_id,
+                              "amount": str(amount)}, _do)
 
 
 def post_escrow_fee(*, amount: Decimal, escrow_id: str) -> Dict[str, Any]:
     """Escrow holding → platform fee revenue."""
-    try:
-        from app.services.platform_integration import get_platform_integration
-        pi = get_platform_integration()
-        pi.ensure_system_account("fee_revenue")
-        return pi.post_transfer(
-            debit_system="escrow_holding", credit_system="fee_revenue",
-            amount=amount, ledger=Ledger.FEE,
-            code=TransferCode.FEE_COLLECTION,
-            reference=f"escrow-fee:{escrow_id}")
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("ledger.escrow_fee_failed", error=str(exc))
-        return {"posted": False, "reason": str(exc)}
+    def _do() -> Dict[str, Any]:
+        try:
+            from app.services.platform_integration import get_platform_integration
+            pi = get_platform_integration()
+            pi.ensure_system_account("fee_revenue")
+            return pi.post_transfer(
+                debit_system="escrow_holding", credit_system="fee_revenue",
+                amount=amount, ledger=Ledger.FEE,
+                code=TransferCode.FEE_COLLECTION,
+                reference=f"escrow-fee:{escrow_id}")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("ledger.escrow_fee_failed", error=str(exc))
+            return {"posted": False, "reason": str(exc)}
+    return _post_with_outbox("escrow_fee",
+                             {"escrow_id": escrow_id, "amount": str(amount)}, _do)
 
 
 def post_escrow_refund(*, buyer_user_id: str, amount: Decimal,
                        escrow_id: str) -> Dict[str, Any]:
     """Escrow holding → buyer wallet (deadline expiry / cancellation)."""
-    try:
-        from app.services.platform_integration import get_platform_integration
-        return get_platform_integration().post_transfer(
-            debit_system="escrow_holding", credit_user=buyer_user_id,
-            amount=amount, ledger=Ledger.ESCROW_HOLDING,
-            code=TransferCode.ESCROW_REFUND,
-            reference=f"escrow-refund:{escrow_id}:{buyer_user_id}")
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("ledger.escrow_refund_failed", error=str(exc))
-        return {"posted": False, "reason": str(exc)}
+    def _do() -> Dict[str, Any]:
+        try:
+            from app.services.platform_integration import get_platform_integration
+            return get_platform_integration().post_transfer(
+                debit_system="escrow_holding", credit_user=buyer_user_id,
+                amount=amount, ledger=Ledger.ESCROW_HOLDING,
+                code=TransferCode.ESCROW_REFUND,
+                reference=f"escrow-refund:{escrow_id}:{buyer_user_id}")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("ledger.escrow_refund_failed", error=str(exc))
+            return {"posted": False, "reason": str(exc)}
+    return _post_with_outbox("escrow_refund",
+                             {"escrow_id": escrow_id, "buyer": buyer_user_id,
+                              "amount": str(amount)}, _do)
 
 
 # ============================================================================
