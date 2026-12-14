@@ -437,18 +437,33 @@ class KafkaEventBus:
         self.brokers = settings.KAFKA_BROKERS
         self.prefix = settings.KAFKA_TOPIC_PREFIX
         self.producer = None
+        self._lock = asyncio.Lock()
         self._stats = {"published": 0, "errors": 0}
 
     async def start(self):
-        if self.producer is None:
-            self.producer = AIOKafkaProducer(bootstrap_servers=self.brokers)
-            await self.producer.start()
-            logger.info("Kafka event bus started", brokers=self.brokers)
+        async with self._lock:
+            if self.producer is not None:
+                return
+            if not self.brokers or not _AIOKAFKA_AVAILABLE:
+                raise RuntimeError("Kafka requires a configured broker and driver")
+            candidate = AIOKafkaProducer(bootstrap_servers=self.brokers, enable_idempotence=True)
+            try:
+                await asyncio.wait_for(candidate.start(), timeout=5)
+            except BaseException:
+                self._stats["errors"] += 1
+                try:
+                    await asyncio.wait_for(candidate.stop(), timeout=3)
+                except Exception:
+                    logger.warning("kafka.cleanup_failed")
+                raise
+            self.producer = candidate
+            logger.info("Kafka event bus started")
 
     async def stop(self):
-        if self.producer is not None:
-            await self.producer.stop()
-            self.producer = None
+        async with self._lock:
+            producer, self.producer = self.producer, None
+            if producer is not None:
+                await asyncio.wait_for(producer.stop(), timeout=10)
 
     async def publish(self, event: BaseEvent):
         if self.producer is None:
@@ -465,8 +480,10 @@ class KafkaEventBus:
             "payload": getattr(event, "payload", {}),
         }).encode()
         try:
-            await self.producer.send_and_wait(
-                topic, envelope, key=event.aggregate_id.encode())
+            await asyncio.wait_for(
+                self.producer.send_and_wait(topic, envelope, key=event.aggregate_id.encode()),
+                timeout=10,
+            )
             self._stats["published"] += 1
         except Exception as exc:
             self._stats["errors"] += 1
@@ -484,22 +501,22 @@ class KafkaEventBus:
 class EventBusService:
     """
     Unified event bus service
-    Uses RabbitMQ if available, falls back to in-memory
+    Durable transport is required for production.
     """
     
     def __init__(self, backend: str = "auto", use_rabbitmq: bool = False):
         from config.settings import settings
         choice = backend
         if choice == "auto":
-            choice = ("kafka" if (settings.KAFKA_BROKERS and _AIOKAFKA_AVAILABLE)
-                      else "rabbitmq" if (use_rabbitmq and _AIO_PIKA_AVAILABLE)
-                      else "memory")
-        if choice == "kafka" and not _AIOKAFKA_AVAILABLE:
-            logger.warning("Kafka requested but aiokafka not installed — using in-memory bus")
-            choice = "memory"
+            choice = "kafka" if settings.KAFKA_BROKERS else ("rabbitmq" if use_rabbitmq else "memory")
+        if choice not in ("kafka", "rabbitmq", "memory"):
+            raise ValueError("Unknown event backend")
+        if choice == "kafka" and (not settings.KAFKA_BROKERS or not _AIOKAFKA_AVAILABLE):
+            raise RuntimeError("Kafka backend unavailable")
         if choice == "rabbitmq" and not _AIO_PIKA_AVAILABLE:
-            logger.warning("RabbitMQ requested but aio_pika not installed — using in-memory bus")
-            choice = "memory"
+            raise RuntimeError("RabbitMQ backend unavailable")
+        if choice == "memory" and str(settings.ENVIRONMENT).lower() in ("prod", "production"):
+            raise RuntimeError("Production requires a durable event backend")
 
         self.backend = choice
         if choice == "kafka":
@@ -513,17 +530,9 @@ class EventBusService:
         self.use_rabbitmq = choice == "rabbitmq"
     
     async def publish(self, event: BaseEvent):
-        """Publish an event; falls back to in-memory on Kafka failure."""
-        try:
-            await self.bus.publish(event)
-        except Exception as exc:
-            if self.backend == "kafka":
-                logger.warning("kafka.publish_failed — falling back to memory",
-                               error=str(exc))
-                await InMemoryEventBus().publish(event)
-            else:
-                raise
-    
+        """Report a failed broker write to callers so they can retry or reconcile."""
+        await self.bus.publish(event)
+
     async def subscribe(
         self,
         name: str,
@@ -532,14 +541,14 @@ class EventBusService:
         async_handler: bool = True
     ):
         """Subscribe to events"""
-        if self.use_rabbitmq:
+        if self.backend in ("rabbitmq","kafka"):
             await self.bus.subscribe(name, handler, event_types, async_handler)
         else:
             self.bus.subscribe(name, handler, event_types, async_handler)
     
     def unsubscribe(self, name: str):
         """Unsubscribe from events (in-memory only)"""
-        if not self.use_rabbitmq:
+        if self.backend == "memory":
             self.bus.unsubscribe(name)
     
     async def start(self):

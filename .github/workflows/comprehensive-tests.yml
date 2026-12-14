@@ -45,6 +45,8 @@ jobs:
     
     env:
       TIGERBEETLE_DISABLED: "true"
+      EVENT_BUS_BACKEND: memory
+      KAFKA_BROKERS: ""
       NEOBANK_TEST_DATABASE_URL: postgresql+asyncpg://postgres:fixture@localhost:5432/fixture
     services:
       postgres:
@@ -536,7 +538,7 @@ jobs:
   test-summary:
     name: Test Summary
     runs-on: ubuntu-latest
-    needs: [unit-tests, integration-tests, e2e-tests, regression-tests, performance-tests, security-tests, go-service-tests]
+    needs: [unit-tests, integration-tests, e2e-tests, regression-tests, performance-tests, security-tests, go-service-tests, ledger-acceptance]
     if: always()
     
     steps:
@@ -558,6 +560,7 @@ jobs:
           echo "| Performance Tests | ${{ needs.performance-tests.result }} |" >> $GITHUB_STEP_SUMMARY
           echo "| Security Tests | ${{ needs.security-tests.result }} |" >> $GITHUB_STEP_SUMMARY
           echo "| Go Service Tests | ${{ needs.go-service-tests.result }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Ledger Acceptance | ${{ needs.ledger-acceptance.result }} |" >> $GITHUB_STEP_SUMMARY
 
       - name: Check for failures
         if: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
