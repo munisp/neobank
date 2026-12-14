@@ -84,20 +84,20 @@ def test_grant_escrow_party_maps_roles():
     assert calls[0][2]["entity_type"] == "escrow"
 
 
-def test_grant_escrow_party_unknown_role_falls_back_to_witness():
+def test_grant_escrow_party_unknown_role_is_rejected():
     calls = _install_permify_stub()
     pi = _fresh_module()
     asyncio.new_event_loop().run_until_complete(
         pi.grant_escrow_party("esc-1", "u-1", "mystery"))
-    assert calls[0][2]["relation"] == "witness"
+    assert not calls
 
 
-def test_check_fails_open_when_permify_unreachable():
+def test_check_fails_closed_when_permify_unreachable():
     _install_permify_stub(raise_exc=ConnectionError("permify down"))
     pi = _fresh_module()
     allowed = asyncio.new_event_loop().run_until_complete(
         pi.check_escrow_permission("esc-1", "u-1", "approve"))
-    assert allowed is True  # DB-level checks still enforce; gap is logged
+    assert allowed is False
 
 
 def test_check_denies_when_permify_denies():
@@ -124,3 +124,14 @@ def test_grant_failure_returns_false_not_exception():
     ok = asyncio.new_event_loop().run_until_complete(
         pi.grant_credit_assessment_subject("ca-1", "u-3"))
     assert ok is False
+
+def test_policy_error_cannot_grant_access():
+    _install_permify_stub(check_error="unavailable", check_allowed=True)
+    pi = _fresh_module()
+    assert asyncio.run(pi.check_escrow_permission("esc", "u", "approve")) is False
+
+
+def test_explicit_grant():
+    _install_permify_stub(check_allowed=True)
+    pi = _fresh_module()
+    assert asyncio.run(pi.check_escrow_permission("esc", "u", "approve")) is True

@@ -199,7 +199,13 @@ class TigerBeetleClient:
     def client(self) -> Client:
         """Get TigerBeetle client instance"""
         if self._client is None:
+            if os.getenv("ENVIRONMENT") == "testing" and not (
+                os.getenv("TIGERBEETLE_ADDRESSES") or os.getenv("TIGERBEETLE_ADDRESS")
+            ):
+                raise RuntimeError("Explicit test ledger address required")
             self._initialize_client()
+        if self._client is None:
+            raise RuntimeError("Ledger unavailable")
         return self._client
     
     def to_cents(self, amount: Decimal) -> int:

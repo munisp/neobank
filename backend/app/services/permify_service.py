@@ -163,7 +163,7 @@ class PermifyService:
                 if response.status == 200:
                     result = await response.json()
                     return PermissionCheckResult(
-                        allowed=result.get("can", "CHECK_RESULT_ALLOWED") == "CHECK_RESULT_ALLOWED",
+                        allowed=result.get("can") == "CHECK_RESULT_ALLOWED",
                         metadata=result.get("metadata")
                     )
                 else:

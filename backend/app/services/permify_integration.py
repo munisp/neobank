@@ -5,9 +5,7 @@ Permify integration helpers for the new platform features
 Design principles:
 - Best-effort relationship writes: Permify tuple writes never block the
   operational path (Postgres remains the system of record).
-- Fail-open checks with logging: when Permify is unreachable, checks
-  degrade gracefully because DB-level role/ownership checks already
-  enforce the same rules; the denial is logged for audit.
+- Financial permissions require an explicit policy approval.
 """
 from typing import Optional
 
@@ -37,7 +35,9 @@ _ESCROW_ROLE_RELATIONS = {
 
 async def grant_escrow_party(escrow_id: str, user_id: str, role: str) -> bool:
     """Write an escrow party relationship tuple (best effort)."""
-    relation = _ESCROW_ROLE_RELATIONS.get(role.lower(), "witness")
+    relation = _ESCROW_ROLE_RELATIONS.get(role.lower())
+    if not relation or not escrow_id or not user_id:
+        return False
     try:
         svc = get_permify_service()
         ok = await svc.write_relationship(
@@ -67,7 +67,9 @@ async def grant_escrow_party(escrow_id: str, user_id: str, role: str) -> bool:
 
 async def revoke_escrow_party(escrow_id: str, user_id: str, role: str) -> bool:
     """Delete an escrow party relationship tuple (best effort)."""
-    relation = _ESCROW_ROLE_RELATIONS.get(role.lower(), "witness")
+    relation = _ESCROW_ROLE_RELATIONS.get(role.lower())
+    if not relation or not escrow_id or not user_id:
+        return False
     try:
         svc = get_permify_service()
         return await svc.delete_relationship(
@@ -155,10 +157,10 @@ async def check_escrow_permission(
     """
     Check an escrow permission via Permify.
 
-    Fails open (returns True) when Permify is unreachable, because the
-    service layer enforces the same role checks against Postgres; the
-    event is logged so the gap is auditable.
+    Reject missing permissions, errors and malformed decisions.
     """
+    if not escrow_id or not user_id or not permission:
+        return False
     try:
         svc = get_permify_service()
         result = await svc.check_permission(
@@ -171,18 +173,18 @@ async def check_escrow_permission(
         )
         if result.error:
             logger.warning(
-                "permify_check_error_fail_open",
+                "permify_check_error_denied",
                 escrow_id=escrow_id,
                 permission=permission,
                 error=result.error,
             )
-            return True
-        return result.allowed
+            return False
+        return result.allowed is True
     except Exception as exc:  # pragma: no cover - defensive
         logger.warning(
-            "permify_check_unreachable_fail_open",
+            "permify_check_unreachable_denied",
             escrow_id=escrow_id,
             permission=permission,
             error=str(exc),
         )
-        return True
+        return False
