@@ -1,0 +1,11 @@
+# Internal ledger acceptance
+
+These services require trusted account mappings, authentication and an upstream authorization decision. Do not expose them as public endpoints. No external clearing or settlement is certified.
+
+Apply database/migrations/004_card_intents.sql before enabling the new card service. Use CARD_DATABASE_URL with restricted PostgreSQL access and CARD_LEDGER_SCOPE with a stable, distinct value per trusted deployment. Set CARD_CLEARING_ACCOUNT_ID on ledger 8. Supply a unique idempotency_key per authorization, at least eight characters. Keep it stable through transport failures. Repeated keys are rejected. Never share the database or ledger namespace across untrusted tenants. Do not include card numbers or personal data in reasons or keys.
+
+Monitor card_intents for reserving, capturing or reversing records. After an interrupted call, use recover(int(auth_id)) on the scoped service. Recovery compares the stored intent with the ledger and never resubmits it. Missing or inconsistent transfers require independent review. Expired holds require reconciliation. Never delete intent rows or reuse authorization keys. Before rollback pause writes and drain unresolved operations. Older in-memory authorizations must be reconciled separately. One chargeback per capture is supported, bounded by the posted amount. Foreign cards remain disabled.
+
+Configure ACH_FEE_ACCOUNT_ID on ledger 2 and BILL_PAY_FEE_ACCOUNT_ID on ledger 3. Fees post on initiation. Voiding a pending ACH hold does not reverse the fee or execute an external ACH return. Posted entries need a separate returns process. Bill completion means an internal posting only.
+
+For FX execution supply a trusted rate_source callable returning a positive Decimal for the exact currency pair. Validate market freshness and quote acceptance upstream. Example quotes are illustrative. Configure FX_USD_CLEARING_ID, FX_USD_FEE_ID, FX_USD_SPREAD_ID and FX_EUR_CLEARING_ID for USD to EUR, adapting currency prefixes for approved pairs. Only USD, EUR and GBP are enabled for these two-decimal calculations. Confirm fee economics and account ownership independently. ACH, bills and FX still require durable upstream idempotency and reconciliation before retries. Never automatically retry ambiguous ledger writes.

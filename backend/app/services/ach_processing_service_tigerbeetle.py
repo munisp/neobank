@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Any
 from enum import Enum
 from decimal import Decimal
+import os
 import uuid
 import structlog
 
@@ -82,6 +83,12 @@ class ACHProcessingServiceTigerBeetle:
                    amount=str(amount),
                    direction=direction.value)
         
+        try:
+            fee_account = int(os.environ["ACH_FEE_ACCOUNT_ID"])
+            if not 0 < fee_account < (1 << 128) - 1:
+                raise ValueError
+        except (KeyError, ValueError):
+            return {"success": False, "error": "Configure a fee account on this ledger"}
         if amount <= 0:
             return {"success": False, "error": "Invalid amount"}
         
@@ -106,7 +113,7 @@ class ACHProcessingServiceTigerBeetle:
         timeout = 4 * 3600 if same_day else 24 * 3600  # seconds
         
         try:
-            # Create pending ACH transfer (settles after timeout)
+            # Create pending ACH transfer (expires unless posted)
             # Plus linked fee transfer
             transfers = [
                 Transfer(
@@ -117,25 +124,31 @@ class ACHProcessingServiceTigerBeetle:
                     ledger=ACH_LEDGER,
                     code=code,
                     flags=TransferFlags.PENDING | TransferFlags.LINKED,
-                    user_data=0,
+                    user_data_64=0,
                     timeout=timeout,
                     timestamp=0
                 ),
                 Transfer(
                     id=ach_id + 1,
                     debit_account_id=from_account_id,
-                    credit_account_id=2,  # Fee revenue account
+                    credit_account_id=fee_account,  # Fee revenue account
                     amount=fee_cents,
-                    ledger=FEE_LEDGER,
+                    ledger=ACH_LEDGER,
                     code=ACH_FEE_CODE,
                     flags=TransferFlags.NONE,
-                    user_data=0,
+                    user_data_64=0,
                     timeout=0,
                     timestamp=0
                 )
             ]
             
-            results = self.tb.client.create_transfers(transfers)
+            if not transfers or any(type(n) is not int or not 0 < n < (1 << 128) - 1
+                                    for t in transfers for n in (t.debit_account_id, t.credit_account_id, t.amount)):
+                return {"success": False, "error": "Invalid transfer"}
+            if any(fee_account in (t.debit_account_id, t.credit_account_id) or t.debit_account_id == t.credit_account_id
+                   for t in transfers[::2]):
+                return {"success": False, "error": "Account conflict"}
+            results = self.tb.create_transfers_batch(transfers)
             
             if results:
                 error_msg = f"ACH transfer failed: {results[0]}"
@@ -178,6 +191,12 @@ class ACHProcessingServiceTigerBeetle:
                    batch_id=batch_id,
                    entry_count=len(batch_entries))
         
+        try:
+            fee_account = int(os.environ["ACH_FEE_ACCOUNT_ID"])
+            if not 0 < fee_account < (1 << 128) - 1:
+                raise ValueError
+        except (KeyError, ValueError):
+            return {"success": False, "error": "Configure a fee account on this ledger"}
         transfers = []
         
         for idx, entry in enumerate(batch_entries):
@@ -209,7 +228,7 @@ class ACHProcessingServiceTigerBeetle:
                     ledger=ACH_LEDGER,
                     code=code,
                     flags=flags,
-                    user_data=0,
+                    user_data_64=0,
                     timeout=24 * 3600,  # Next-day settlement
                     timestamp=0
                 )
@@ -220,19 +239,25 @@ class ACHProcessingServiceTigerBeetle:
                 Transfer(
                     id=entry_id + 1,
                     debit_account_id=entry["from_account_id"],
-                    credit_account_id=2,
+                    credit_account_id=fee_account,
                     amount=fee_cents,
-                    ledger=FEE_LEDGER,
+                    ledger=ACH_LEDGER,
                     code=ACH_FEE_CODE,
                     flags=TransferFlags.LINKED if idx < len(batch_entries) - 1 else TransferFlags.NONE,
-                    user_data=0,
+                    user_data_64=0,
                     timeout=0,
                     timestamp=0
                 )
             )
         
         try:
-            results = self.tb.client.create_transfers(transfers)
+            if not transfers or any(type(n) is not int or not 0 < n < (1 << 128) - 1
+                                    for t in transfers for n in (t.debit_account_id, t.credit_account_id, t.amount)):
+                return {"success": False, "error": "Invalid transfer"}
+            if any(fee_account in (t.debit_account_id, t.credit_account_id) or t.debit_account_id == t.credit_account_id
+                   for t in transfers[::2]):
+                return {"success": False, "error": "Account conflict"}
+            results = self.tb.create_transfers_batch(transfers)
             
             if results:
                 error_msg = f"Batch failed: {len(results)} errors"
@@ -282,22 +307,13 @@ class ACHProcessingServiceTigerBeetle:
         
         logger.info("Returning ACH transfer", ach_id=ach_id, return_code=return_code)
         
-        # Lookup original transfer to get amount
-        # In production, store transfer metadata
-        
-        return_id = int(uuid.uuid4().int & (1<<63)-1)
-        return_fee_cents = self.tb.to_cents(self.fees["return"])
-        
-        # Return transfers reverse the original direction
-        # Plus apply return fee
-        
-        return {
-            "success": True,
-            "return_id": return_id,
-            "original_ach_id": ach_id,
-            "return_code": return_code,
-            "reason": reason,
-            "return_fee": float(self.fees["return"]),
-            "status": "returned",
-            "message": "ACH transfer returned"
-        }
+        original = self.tb.lookup_transfer(ach_id)
+        if (not original or original.ledger != ACH_LEDGER or not original.flags & TransferFlags.PENDING
+                or original.code not in {ACH_PPD_DEBIT_CODE, ACH_PPD_CREDIT_CODE, ACH_CCD_DEBIT_CODE,
+                                         ACH_CCD_CREDIT_CODE, ACH_WEB_DEBIT_CODE, ACH_WEB_CREDIT_CODE}):
+            return {"success": False, "error": "Verified pending ACH entry required"}
+        return_id = self.tb.generate_transfer_id("ach-void", str(ach_id))
+        if self.tb.void_pending_transfer(return_id, ach_id) is not None:
+            return {"success": False, "status": "review_required", "return_id": return_id}
+        return dict(success=True, status="hold_voided", original_ach_id=ach_id, return_id=return_id,
+                    return_code=return_code, reason=reason, return_fee=0)

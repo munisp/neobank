@@ -6,6 +6,7 @@ Handles foreign exchange with atomic cross-currency transfers
 from datetime import datetime, timedelta
 from typing import Dict, Optional, Any
 from decimal import Decimal, ROUND_DOWN
+import os
 import uuid
 import structlog
 
@@ -26,7 +27,8 @@ FX_SPREAD_CODE = 4003
 class FXServiceTigerBeetle:
     """FX Service with TigerBeetle multi-ledger atomic transfers"""
     
-    def __init__(self):
+    def __init__(self, rate_source=None):
+        self.rate_source = rate_source
         self.tb = tigerbeetle_client
         self.fx_transfers = {}
         
@@ -91,15 +93,30 @@ class FXServiceTigerBeetle:
                    to_currency=to_currency,
                    amount=str(amount))
         
+        # Never settle at illustrative quote rates. The caller must inject an approved rate source.
+        if not self.rate_source or from_currency == to_currency or not {from_currency, to_currency} <= {"USD","EUR","GBP"}:
+            return {"success": False, "error": "Live two-decimal currency pair required"}
+        try:
+            source, destination, fee_account, spread_account = [
+                int(os.environ["FX_" + c + "_" + role + "_ID"]) for c, role in (
+                    (from_currency,"CLEARING"), (to_currency,"CLEARING"),
+                    (from_currency,"FEE"), (from_currency,"SPREAD"))]
+            accounts = [source, destination, fee_account, spread_account, from_account_id, to_account_id]
+            if len(set(accounts)) != 6 or any(type(a) is not int or not 0 < a < (1 << 128)-1 for a in accounts):
+                raise ValueError
+            market_rate = self.rate_source(from_currency, to_currency)
+            if not isinstance(market_rate, Decimal) or not market_rate.is_finite() or market_rate <= 0:
+                raise ValueError
+        except (KeyError, ValueError, TypeError):
+            return {"success": False, "error": "Invalid rate or account mapping"}
         if amount <= 0:
             return {"success": False, "error": "Invalid amount"}
         
         # Get FX rate
-        fx_rate = self.get_fx_rate(from_currency, to_currency)
+        fx_rate = (market_rate * (1 - self.spread_percentage)).quantize(Decimal("0.0001"))
         converted_amount = (amount * fx_rate).quantize(Decimal("0.01"))
         
         # Calculate spread (bank revenue)
-        market_rate = self.fx_rates.get((from_currency, to_currency), Decimal("1.0"))
         spread_amount = (amount * (market_rate - fx_rate)).quantize(Decimal("0.01"), rounding=ROUND_DOWN)
         
         # FX fee
@@ -125,25 +142,25 @@ class FXServiceTigerBeetle:
                 Transfer(
                     id=fx_id,
                     debit_account_id=from_account_id,
-                    credit_account_id=100,  # FX clearing (source currency)
+                    credit_account_id=source,  # FX clearing (source currency)
                     amount=amount_cents,
                     ledger=from_ledger,
                     code=FX_CONVERSION_CODE,
                     flags=TransferFlags.LINKED,
-                    user_data=0,
+                    user_data_64=0,
                     timeout=0,
                     timestamp=0
                 ),
                 # 2. Credit destination currency to beneficiary
                 Transfer(
                     id=fx_id + 1,
-                    debit_account_id=101,  # FX clearing (dest currency)
+                    debit_account_id=destination,  # FX clearing (dest currency)
                     credit_account_id=to_account_id,
                     amount=converted_cents,
                     ledger=to_ledger,
                     code=FX_CONVERSION_CODE,
                     flags=TransferFlags.LINKED,
-                    user_data=0,
+                    user_data_64=0,
                     timeout=0,
                     timestamp=0
                 ),
@@ -151,31 +168,33 @@ class FXServiceTigerBeetle:
                 Transfer(
                     id=fx_id + 2,
                     debit_account_id=from_account_id,
-                    credit_account_id=2,  # Fee revenue
+                    credit_account_id=fee_account,  # Fee revenue
                     amount=fee_cents,
-                    ledger=FEE_LEDGER,
+                    ledger=from_ledger,
                     code=FX_FEE_CODE,
                     flags=TransferFlags.LINKED,
-                    user_data=0,
+                    user_data_64=0,
                     timeout=0,
                     timestamp=0
                 ),
                 # 4. FX spread revenue
                 Transfer(
                     id=fx_id + 3,
-                    debit_account_id=100,  # FX clearing
-                    credit_account_id=2,  # Revenue
+                    debit_account_id=source,  # FX clearing
+                    credit_account_id=spread_account,  # Revenue
                     amount=spread_cents,
                     ledger=from_ledger,
                     code=FX_SPREAD_CODE,
                     flags=TransferFlags.NONE,  # Last in chain
-                    user_data=0,
+                    user_data_64=0,
                     timeout=0,
                     timestamp=0
                 )
             ]
             
-            results = self.tb.client.create_transfers(transfers)
+            if any(not 0 < t.amount < (1 << 128)-1 for t in transfers):
+                return {"success": False, "error": "Invalid FX leg"}
+            results = self.tb.create_transfers_batch(transfers)
             
             if results:
                 error_msg = f"FX transfer failed: {results[0]}"
@@ -206,7 +225,7 @@ class FXServiceTigerBeetle:
             "beneficiary_name": beneficiary_name,
             "beneficiary_bank": beneficiary_bank,
             "swift_code": swift_code,
-            "status": "completed",
+            "status": "ledger_posted",
             "created_at": datetime.now().isoformat(),
             "estimated_delivery": (datetime.now() + timedelta(days=2)).isoformat()
         }
@@ -214,7 +233,7 @@ class FXServiceTigerBeetle:
         return {
             "success": True,
             "fx_id": fx_id,
-            "status": "completed",
+            "status": "ledger_posted",
             "source_amount": float(amount),
             "source_currency": from_currency,
             "converted_amount": float(converted_amount),
@@ -225,7 +244,7 @@ class FXServiceTigerBeetle:
             "total_cost": float(amount + fx_fee),
             "estimated_delivery": self.fx_transfers[fx_id]["estimated_delivery"],
             "tigerbeetle_transfer_ids": [fx_id, fx_id + 1, fx_id + 2, fx_id + 3],
-            "message": "FX transfer completed successfully"
+            "message": "Ledger posted. External delivery unconfirmed."
         }
     
     async def get_fx_quote(

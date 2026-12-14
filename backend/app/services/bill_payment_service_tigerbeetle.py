@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Any
 from enum import Enum
 from decimal import Decimal
+import os
 import uuid
 import structlog
 
@@ -77,6 +78,12 @@ class BillPaymentServiceTigerBeetle:
                    biller=biller_id,
                    amount=str(amount))
         
+        try:
+            fee_account = int(os.environ["BILL_PAY_FEE_ACCOUNT_ID"])
+            if not 0 < fee_account < (1 << 128) - 1:
+                raise ValueError
+        except (KeyError, ValueError):
+            return {"success": False, "error": "Configure a fee account on this ledger"}
         if amount <= 0:
             return {"success": False, "error": "Invalid amount"}
         
@@ -110,25 +117,31 @@ class BillPaymentServiceTigerBeetle:
                     ledger=BILL_PAY_LEDGER,
                     code=code,
                     flags=TransferFlags.LINKED,
-                    user_data=0,
+                    user_data_64=0,
                     timeout=0,
                     timestamp=0
                 ),
                 Transfer(
                     id=payment_id + 1,
                     debit_account_id=customer_account_id,
-                    credit_account_id=2,  # Fee revenue
+                    credit_account_id=fee_account,  # Fee revenue
                     amount=fee_cents,
-                    ledger=FEE_LEDGER,
+                    ledger=BILL_PAY_LEDGER,
                     code=BILL_PAY_FEE_CODE,
                     flags=TransferFlags.NONE,
-                    user_data=0,
+                    user_data_64=0,
                     timeout=0,
                     timestamp=0
                 )
             ]
             
-            results = self.tb.client.create_transfers(transfers)
+            if not transfers or any(type(n) is not int or not 0 < n < (1 << 128) - 1
+                                    for t in transfers for n in (t.debit_account_id, t.credit_account_id, t.amount)):
+                return {"success": False, "error": "Invalid transfer"}
+            if any(fee_account in (t.debit_account_id, t.credit_account_id) or t.debit_account_id == t.credit_account_id
+                   for t in transfers[::2]):
+                return {"success": False, "error": "Account conflict"}
+            results = self.tb.create_transfers_batch(transfers)
             
             if results:
                 error_msg = f"Payment failed: {results[0]}"
@@ -233,6 +246,12 @@ class BillPaymentServiceTigerBeetle:
                    batch_id=batch_id,
                    payment_count=len(payments))
         
+        try:
+            fee_account = int(os.environ["BILL_PAY_FEE_ACCOUNT_ID"])
+            if not 0 < fee_account < (1 << 128) - 1:
+                raise ValueError
+        except (KeyError, ValueError):
+            return {"success": False, "error": "Configure a fee account on this ledger"}
         transfers = []
         
         for idx, payment in enumerate(payments):
@@ -263,7 +282,7 @@ class BillPaymentServiceTigerBeetle:
                     ledger=BILL_PAY_LEDGER,
                     code=code,
                     flags=flags,
-                    user_data=0,
+                    user_data_64=0,
                     timeout=0,
                     timestamp=0
                 )
@@ -273,19 +292,25 @@ class BillPaymentServiceTigerBeetle:
                 Transfer(
                     id=payment_id + 1,
                     debit_account_id=customer_account_id,
-                    credit_account_id=2,
+                    credit_account_id=fee_account,
                     amount=fee_cents,
-                    ledger=FEE_LEDGER,
+                    ledger=BILL_PAY_LEDGER,
                     code=BILL_PAY_FEE_CODE,
                     flags=TransferFlags.LINKED if idx < len(payments) - 1 else TransferFlags.NONE,
-                    user_data=0,
+                    user_data_64=0,
                     timeout=0,
                     timestamp=0
                 )
             )
         
         try:
-            results = self.tb.client.create_transfers(transfers)
+            if not transfers or any(type(n) is not int or not 0 < n < (1 << 128) - 1
+                                    for t in transfers for n in (t.debit_account_id, t.credit_account_id, t.amount)):
+                return {"success": False, "error": "Invalid transfer"}
+            if any(fee_account in (t.debit_account_id, t.credit_account_id) or t.debit_account_id == t.credit_account_id
+                   for t in transfers[::2]):
+                return {"success": False, "error": "Account conflict"}
+            results = self.tb.create_transfers_batch(transfers)
             
             if results:
                 error_msg = f"Batch failed: {len(results)} errors"
