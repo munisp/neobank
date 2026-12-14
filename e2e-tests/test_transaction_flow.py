@@ -2,6 +2,8 @@
 End-to-End Tests for Transaction Submission Flow
 Tests transfer creation, validation, confirmation, and error handling
 """
+import re
+
 import pytest
 from playwright.sync_api import Page, expect
 from playwright_config import (
@@ -87,7 +89,7 @@ class TestTransactionFlow:
         # Verify transaction ID is displayed
         transaction_id = page.locator('.transaction-id')
         expect(transaction_id).to_be_visible()
-        expect(transaction_id).to_have_text(/TX-\d+/)
+        expect(transaction_id).to_have_text(re.compile(r"TX-\d+"))
     
     def test_transfer_with_insufficient_balance(self, page: Page):
         """Test transfer fails when account has insufficient balance"""
@@ -454,7 +456,7 @@ class TestTransactionFlow:
         # Verify fees are displayed if applicable
         fees_element = confirmation_modal.locator('.fees')
         if fees_element.is_visible():
-            expect(fees_element).to_have_text(/\d+\.\d{2}/)
+            expect(fees_element).to_have_text(re.compile(r"\d+\.\d{2}"))
 
 
 class TestTransactionHistory:
