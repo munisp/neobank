@@ -2,7 +2,7 @@ name: Comprehensive Test Suite
 
 on:
   push:
-    branches: [main, develop, 'feature/*', 'release/*']
+    branches: [main, develop, 'feature/*', 'release/*', 'fix/multi-market-readiness-20261214']
   pull_request:
     branches: [main, develop]
   schedule:
@@ -24,9 +24,12 @@ on:
           - performance
           - security
 
+permissions:
+  contents: read
+
 env:
   PYTHON_VERSION: '3.11'
-  GO_VERSION: '1.21'
+  GO_VERSION: '1.23.x'
   NODE_VERSION: '20'
   REDIS_URL: redis://localhost:6379
   KAFKA_BROKERS: localhost:9092
@@ -64,11 +67,13 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: services/*-go/go.sum
           cache: true
 
       - name: Install Python dependencies
         run: |
           cd backend
+          python -m pip install torch==2.8.0 torchvision==0.23.0 --index-url https://download.pytorch.org/whl/cpu
           pip install -r requirements.txt
           pip install pytest pytest-asyncio pytest-cov httpx
 
@@ -138,8 +143,16 @@ jobs:
         ports:
           - 9092:9092
         env:
-          KAFKA_BROKER_ID: 1
-          KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+          CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+          KAFKA_NODE_ID: 1
+          KAFKA_PROCESS_ROLES: broker,controller
+          KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+          KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+          KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+          KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093
+          KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+          KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+          KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
           KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092
           KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
 
@@ -156,6 +169,7 @@ jobs:
       - name: Install dependencies
         run: |
           cd backend
+          python -m pip install torch==2.8.0 torchvision==0.23.0 --index-url https://download.pytorch.org/whl/cpu
           pip install -r requirements.txt
           pip install pytest pytest-asyncio httpx
 
@@ -163,12 +177,12 @@ jobs:
         run: |
           sleep 10
           # Wait for Kafka
-          timeout 60 bash -c 'until nc -z localhost 9092; do sleep 1; done' || true
+          timeout 60 bash -c 'until nc -z localhost 9092; do sleep 1; done'
 
       - name: Run database migrations
         run: |
           cd backend
-          alembic upgrade head || true
+          alembic upgrade head
         env:
           DATABASE_URL: ${{ env.DATABASE_URL }}
 
@@ -242,6 +256,7 @@ jobs:
       - name: Install backend dependencies
         run: |
           cd backend
+          python -m pip install torch==2.8.0 torchvision==0.23.0 --index-url https://download.pytorch.org/whl/cpu
           pip install -r requirements.txt
 
       - name: Install frontend dependencies
@@ -305,6 +320,7 @@ jobs:
       - name: Install dependencies
         run: |
           cd backend
+          python -m pip install torch==2.8.0 torchvision==0.23.0 --index-url https://download.pytorch.org/whl/cpu
           pip install -r requirements.txt
           pip install pytest pytest-asyncio httpx
 
@@ -363,6 +379,7 @@ jobs:
       - name: Install dependencies
         run: |
           cd backend
+          python -m pip install torch==2.8.0 torchvision==0.23.0 --index-url https://download.pytorch.org/whl/cpu
           pip install -r requirements.txt
           pip install pytest pytest-asyncio httpx locust
 
@@ -386,8 +403,7 @@ jobs:
       - name: Run Locust load test
         run: |
           cd tests/performance
-          locust -f locustfile.py --headless -u 100 -r 10 --run-time 60s --host http://localhost:8000 --csv=locust_results || true
-        continue-on-error: true
+          locust -f locustfile.py --headless -u 100 -r 10 --run-time 60s --host http://localhost:8000 --csv=locust_results
 
       - name: Upload performance results
         uses: actions/upload-artifact@v4
@@ -423,20 +439,19 @@ jobs:
       - name: Install dependencies
         run: |
           cd backend
+          python -m pip install torch==2.8.0 torchvision==0.23.0 --index-url https://download.pytorch.org/whl/cpu
           pip install -r requirements.txt
           pip install pytest pytest-asyncio httpx bandit safety
 
       - name: Run Bandit security scan
         run: |
           cd backend
-          bandit -r app/ -f json -o bandit-report.json || true
-        continue-on-error: true
+          bandit -r app/ -f json -o bandit-report.json
 
       - name: Run Safety dependency check
         run: |
           cd backend
-          safety check --json > safety-report.json || true
-        continue-on-error: true
+          safety check --json > safety-report.json
 
       - name: Start backend
         run: |
@@ -482,6 +497,7 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: services/*-go/go.sum
           cache: true
 
       - name: Run Go tests for all services
@@ -491,7 +507,7 @@ jobs:
               echo "Testing $service"
               cd "$service"
               go mod download
-              go test -v -race -coverprofile=coverage.out ./... || true
+              go test -v -race -coverprofile=coverage.out ./...
               cd -
             fi
           done
@@ -502,7 +518,7 @@ jobs:
             if [ -d "$service" ] && [ -f "$service/go.mod" ]; then
               echo "Building $service"
               cd "$service"
-              go build -o /dev/null ./... || true
+              go build ./...
               cd -
             fi
           done
@@ -535,7 +551,7 @@ jobs:
           echo "| Go Service Tests | ${{ needs.go-service-tests.result }} |" >> $GITHUB_STEP_SUMMARY
 
       - name: Check for failures
-        if: ${{ contains(needs.*.result, 'failure') }}
+        if: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
         run: |
           echo "Some tests failed. Please check the individual job logs."
           exit 1
