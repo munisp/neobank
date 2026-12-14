@@ -9,6 +9,7 @@ from enum import Enum
 from decimal import Decimal
 import os
 import uuid
+from .rail_journal import RailJournal, current, protected, submit
 import structlog
 
 from ..infrastructure.tigerbeetle_client import tigerbeetle_client, ACH_LEDGER, FEE_LEDGER
@@ -45,7 +46,8 @@ class ACHStatus(str, Enum):
 class ACHProcessingServiceTigerBeetle:
     """ACH Processing with TigerBeetle batch transfers"""
     
-    def __init__(self):
+    def __init__(self, *, journal=None):
+        self.journal = journal or RailJournal()
         self.tb = tigerbeetle_client
         self.ach_batches = {}
         self.daily_limits = {
@@ -60,6 +62,7 @@ class ACHProcessingServiceTigerBeetle:
             "return": Decimal("2.50")
         }
     
+    @protected
     async def initiate_ach_transfer(
         self,
         from_account_id: int,
@@ -96,7 +99,7 @@ class ACHProcessingServiceTigerBeetle:
         fee = self.fees["same_day"] if same_day else self.fees["standard"]
         
         # Generate ACH entry ID
-        ach_id = int(uuid.uuid4().int & (1<<63)-1)
+        ach_id = current.get()["base"]
         
         # Determine transfer code based on SEC code and direction
         if sec_code == ACHSECCode.PPD:
@@ -148,7 +151,7 @@ class ACHProcessingServiceTigerBeetle:
             if any(fee_account in (t.debit_account_id, t.credit_account_id) or t.debit_account_id == t.credit_account_id
                    for t in transfers[::2]):
                 return {"success": False, "error": "Account conflict"}
-            results = self.tb.create_transfers_batch(transfers)
+            results = await submit(self.tb, transfers)
             
             if results:
                 error_msg = f"ACH transfer failed: {results[0]}"
@@ -174,6 +177,7 @@ class ACHProcessingServiceTigerBeetle:
             "message": f"ACH transfer pending ({'same-day' if same_day else 'next-day'} settlement)"
         }
     
+    @protected
     async def process_ach_batch(
         self,
         batch_entries: List[Dict[str, Any]],
@@ -185,7 +189,7 @@ class ACHProcessingServiceTigerBeetle:
         All entries in batch succeed or all fail
         """
         
-        batch_id = int(uuid.uuid4().int & (1<<63)-1)
+        batch_id = current.get()["base"]
         
         logger.info("Processing ACH batch",
                    batch_id=batch_id,
@@ -257,7 +261,7 @@ class ACHProcessingServiceTigerBeetle:
             if any(fee_account in (t.debit_account_id, t.credit_account_id) or t.debit_account_id == t.credit_account_id
                    for t in transfers[::2]):
                 return {"success": False, "error": "Account conflict"}
-            results = self.tb.create_transfers_batch(transfers)
+            results = await submit(self.tb, transfers)
             
             if results:
                 error_msg = f"Batch failed: {len(results)} errors"

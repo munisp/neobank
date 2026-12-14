@@ -8,6 +8,7 @@ from typing import Dict, Optional, Any
 from decimal import Decimal, ROUND_DOWN
 import os
 import uuid
+from .rail_journal import RailJournal, current, protected, submit
 import structlog
 
 from ..infrastructure.tigerbeetle_client import (
@@ -27,8 +28,9 @@ FX_SPREAD_CODE = 4003
 class FXServiceTigerBeetle:
     """FX Service with TigerBeetle multi-ledger atomic transfers"""
     
-    def __init__(self, rate_source=None):
+    def __init__(self, rate_source=None, *, journal=None):
         self.rate_source = rate_source
+        self.journal = journal or RailJournal()
         self.tb = tigerbeetle_client
         self.fx_transfers = {}
         
@@ -64,6 +66,7 @@ class FXServiceTigerBeetle:
         rate_with_spread = base_rate * (Decimal("1.0") - self.spread_percentage)
         return rate_with_spread.quantize(Decimal("0.0001"))
     
+    @protected
     async def execute_fx_transfer(
         self,
         from_account_id: int,
@@ -123,7 +126,7 @@ class FXServiceTigerBeetle:
         fx_fee = Decimal("15.00") + (amount * Decimal("0.005")).quantize(Decimal("0.01"), rounding=ROUND_DOWN)  # $15 + 0.5%
         
         # Generate transfer ID
-        fx_id = int(uuid.uuid4().int & (1<<63)-1)
+        fx_id = current.get()["base"]
         
         # Get ledger IDs
         from_ledger = self.currency_ledgers.get(from_currency, FX_LEDGER_USD)
@@ -194,7 +197,7 @@ class FXServiceTigerBeetle:
             
             if any(not 0 < t.amount < (1 << 128)-1 for t in transfers):
                 return {"success": False, "error": "Invalid FX leg"}
-            results = self.tb.create_transfers_batch(transfers)
+            results = await submit(self.tb, transfers)
             
             if results:
                 error_msg = f"FX transfer failed: {results[0]}"

@@ -9,6 +9,7 @@ from enum import Enum
 from decimal import Decimal
 import os
 import uuid
+from .rail_journal import RailJournal, current, protected, submit
 import structlog
 
 from ..infrastructure.tigerbeetle_client import tigerbeetle_client, BILL_PAY_LEDGER, FEE_LEDGER
@@ -42,7 +43,8 @@ class BillCategory(str, Enum):
 class BillPaymentServiceTigerBeetle:
     """Bill Payment with TigerBeetle atomic transfers"""
     
-    def __init__(self):
+    def __init__(self, *, journal=None):
+        self.journal = journal or RailJournal()
         self.tb = tigerbeetle_client
         self.payments = {}
         self.recurring_payments = {}
@@ -55,6 +57,7 @@ class BillPaymentServiceTigerBeetle:
         # Biller account mappings (in production, from database)
         self.biller_accounts = {}
     
+    @protected
     async def pay_bill(
         self,
         customer_account_id: int,
@@ -91,7 +94,7 @@ class BillPaymentServiceTigerBeetle:
         fee = self.fees["expedited"] if expedited else self.fees["standard"]
         
         # Generate payment ID
-        payment_id = int(uuid.uuid4().int & (1<<63)-1)
+        payment_id = current.get()["base"]
         
         # Determine transfer code
         code_map = {
@@ -141,7 +144,7 @@ class BillPaymentServiceTigerBeetle:
             if any(fee_account in (t.debit_account_id, t.credit_account_id) or t.debit_account_id == t.credit_account_id
                    for t in transfers[::2]):
                 return {"success": False, "error": "Account conflict"}
-            results = self.tb.create_transfers_batch(transfers)
+            results = await submit(self.tb, transfers)
             
             if results:
                 error_msg = f"Payment failed: {results[0]}"
@@ -229,6 +232,7 @@ class BillPaymentServiceTigerBeetle:
             "message": "Recurring payment setup successful"
         }
     
+    @protected
     async def process_multi_biller_batch(
         self,
         customer_account_id: int,
@@ -240,7 +244,7 @@ class BillPaymentServiceTigerBeetle:
         All payments succeed or all fail
         """
         
-        batch_id = int(uuid.uuid4().int & (1<<63)-1)
+        batch_id = current.get()["base"]
         
         logger.info("Processing multi-biller batch",
                    batch_id=batch_id,
@@ -310,7 +314,7 @@ class BillPaymentServiceTigerBeetle:
             if any(fee_account in (t.debit_account_id, t.credit_account_id) or t.debit_account_id == t.credit_account_id
                    for t in transfers[::2]):
                 return {"success": False, "error": "Account conflict"}
-            results = self.tb.create_transfers_batch(transfers)
+            results = await submit(self.tb, transfers)
             
             if results:
                 error_msg = f"Batch failed: {len(results)} errors"

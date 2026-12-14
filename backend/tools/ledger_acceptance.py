@@ -77,7 +77,9 @@ async def verify(migration_only=False):
             assert (await cards.process_chargeback(hold["auth_id"], "test"))["success"]
             assert not (await cards.process_chargeback(hold["auth_id"], "test"))["success"]
             assert ledger.lookup_account(501).credits_posted == 325
-            await pool.close()
+            from app.services.rail_journal import RailJournal
+            await conn.execute(MIGRATION.with_name("005_rail_intents.sql").read_text())
+            journal = RailJournal(pool,"test")
             print("Persistent card hold, competing captures and bounded reversal passed", flush=True)
             from app.services.ach_processing_service_tigerbeetle import ACHProcessingServiceTigerBeetle, ACHDirection, ACHSECCode
             from app.services.bill_payment_service_tigerbeetle import BillPaymentServiceTigerBeetle, BillCategory
@@ -88,23 +90,31 @@ async def verify(migration_only=False):
             os.environ.update(ACH_FEE_ACCOUNT_ID="603", BILL_PAY_FEE_ACCOUNT_ID="703",
                               FX_USD_CLEARING_ID="803", FX_EUR_CLEARING_ID="804",
                               FX_USD_FEE_ID="805", FX_USD_SPREAD_ID="806")
-            ach = ACHProcessingServiceTigerBeetle()
-            entry = await ach.initiate_ach_transfer(601,602,Decimal("10"),ACHDirection.DEBIT,ACHSECCode.PPD,"fixture")
+            ach = ACHProcessingServiceTigerBeetle(journal=journal)
+            entry = await ach.initiate_ach_transfer(601,602,Decimal("10"),ACHDirection.DEBIT,ACHSECCode.PPD,"fixture",idempotency_key="ach-entry")
             assert entry["success"] and ledger.lookup_account(601).debits_pending == 1000
             assert (await ach.return_ach_transfer(entry["ach_id"],"R01","fixture"))["success"]
             assert ledger.lookup_account(601).debits_pending == 0
             assert ledger.lookup_account(603).credits_posted == 25
-            bill = BillPaymentServiceTigerBeetle()
-            assert (await bill.pay_bill(701,"vendor",702,Decimal("10"),BillCategory.UTILITY,"fixture"))["success"]
+            bill = BillPaymentServiceTigerBeetle(journal=journal)
+            bill_args = (701,"vendor",702,Decimal("10"),BillCategory.UTILITY,"fixture")
+            receipt = await bill.pay_bill(*bill_args,idempotency_key="bill-once")
+            assert receipt["success"]
+            restarted = BillPaymentServiceTigerBeetle(journal=RailJournal(pool,"test"))
+            assert receipt == await restarted.pay_bill(*bill_args,idempotency_key="bill-once")
+            conflict = await bill.pay_bill(701,"vendor",702,Decimal("11"),BillCategory.UTILITY,"fixture",idempotency_key="bill-once")
+            assert conflict["status"] == "key_conflict"
             assert ledger.lookup_account(702).credits_posted == 1000
             assert ledger.lookup_account(703).credits_posted == 100
-            assert not (await bill.pay_bill(701,"vendor",799,Decimal("10"),BillCategory.UTILITY,"fixture"))["success"]
+            assert not (await bill.pay_bill(701,"vendor",799,Decimal("10"),BillCategory.UTILITY,"fixture",idempotency_key="bad-bill"))["success"]
             assert ledger.lookup_account(703).credits_posted == 100
-            fx = FXServiceTigerBeetle(lambda a,b: Decimal("0.92"))
-            assert (await fx.execute_fx_transfer(801,802,Decimal("100"),"USD","EUR","a","b","c"))["success"]
+            fx = FXServiceTigerBeetle(lambda a,b: Decimal("0.92"),journal=journal)
+            assert (await fx.execute_fx_transfer(801,802,Decimal("100"),"USD","EUR","a","b","c",idempotency_key="fx-trade"))["success"]
             assert ledger.lookup_account(801).debits_posted == 11550
             assert ledger.lookup_account(802).credits_posted == 9062
             assert ledger.lookup_account(806).credits_posted == 138
+            await pool.close()
+            print("Durable bill replay and conflict passed",flush=True)
             print("ACH void, linked bill rollback and FX posting passed", flush=True)
             await conn.execute("CREATE TABLE accounts(id uuid primary key, currency text,balance numeric,tigerbeetle_account_id text)")
             account = uuid4()
