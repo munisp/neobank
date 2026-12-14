@@ -5,7 +5,7 @@ Handles foreign exchange with atomic cross-currency transfers
 
 from datetime import datetime, timedelta
 from typing import Dict, Optional, Any
-from decimal import Decimal
+from decimal import Decimal, ROUND_DOWN
 import uuid
 import structlog
 
@@ -100,10 +100,10 @@ class FXServiceTigerBeetle:
         
         # Calculate spread (bank revenue)
         market_rate = self.fx_rates.get((from_currency, to_currency), Decimal("1.0"))
-        spread_amount = amount * (market_rate - fx_rate)
+        spread_amount = (amount * (market_rate - fx_rate)).quantize(Decimal("0.01"), rounding=ROUND_DOWN)
         
         # FX fee
-        fx_fee = Decimal("15.00") + (amount * Decimal("0.005"))  # $15 + 0.5%
+        fx_fee = Decimal("15.00") + (amount * Decimal("0.005")).quantize(Decimal("0.01"), rounding=ROUND_DOWN)  # $15 + 0.5%
         
         # Generate transfer ID
         fx_id = int(uuid.uuid4().int & (1<<63)-1)
@@ -240,9 +240,9 @@ class FXServiceTigerBeetle:
         converted_amount = (amount * fx_rate).quantize(Decimal("0.01"))
         
         market_rate = self.fx_rates.get((from_currency, to_currency), Decimal("1.0"))
-        spread_amount = amount * (market_rate - fx_rate)
+        spread_amount = (amount * (market_rate - fx_rate)).quantize(Decimal("0.01"), rounding=ROUND_DOWN)
         
-        fx_fee = Decimal("15.00") + (amount * Decimal("0.005"))
+        fx_fee = Decimal("15.00") + (amount * Decimal("0.005")).quantize(Decimal("0.01"), rounding=ROUND_DOWN)
         
         return {
             "success": True,

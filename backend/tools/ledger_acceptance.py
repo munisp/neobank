@@ -55,6 +55,19 @@ async def verify(migration_only=False):
                 assert debit.debits_pending == credit.credits_pending == 0
                 assert debit.debits_posted == credit.credits_posted == expected
             print("Full and partial capture, void and repeat resolution passed", flush=True)
+            from decimal import Decimal
+            from app.services.card_service_tigerbeetle import CardServiceTigerBeetle, CARD_LEDGER
+            assert ledger.create_account(501, CARD_LEDGER, 1)
+            assert ledger.create_account(502, CARD_LEDGER, 2)
+            os.environ["CARD_CLEARING_ACCOUNT_ID"] = "502"
+            cards = CardServiceTigerBeetle()
+            hold = await cards.authorize_transaction("fixture", 501, Decimal("5.00"), "store", "retail")
+            assert hold["success"] and ledger.lookup_account(501).debits_pending == 500
+            capture = await cards.settle_transaction(hold["auth_id"], Decimal("3.25"))
+            assert capture["success"] and ledger.lookup_account(501).debits_pending == 0
+            assert not (await cards.settle_transaction(hold["auth_id"]))["success"]
+            assert ledger.lookup_account(501).debits_posted == ledger.lookup_account(502).credits_posted == 325
+            print("Card authorization, partial posting and duplicate rejection passed", flush=True)
             await conn.execute("CREATE TABLE accounts(id uuid primary key, currency text,balance numeric,tigerbeetle_account_id text)")
             account = uuid4()
             await conn.execute("INSERT INTO accounts VALUES ($1,'STN',12.34,'102')",account)

@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 from typing import Dict, Optional, Any
 from enum import Enum
 from decimal import Decimal
+import os
 import uuid
 import structlog
 
@@ -69,82 +70,33 @@ class CardServiceTigerBeetle:
                    merchant=merchant_name,
                    amount=str(amount))
         
-        if amount <= 0:
-            return {"success": False, "error": "Invalid amount"}
-        
-        # Generate authorization ID
-        auth_id = int(uuid.uuid4().int & (1<<63)-1)
-        
-        # Calculate fees
-        foreign_fee = Decimal("0")
         if is_foreign:
-            foreign_fee = amount * self.fees["foreign_transaction"]
-        
-        amount_cents = self.tb.to_cents(amount)
-        fee_cents = self.tb.to_cents(foreign_fee)
-        
+            return {"success": False, "error": "Foreign fee settlement is not configured"}
         try:
-            # Create pending authorization hold (settles in 3 days if not captured)
-            transfers = [
-                Transfer(
-                    id=auth_id,
-                    debit_account_id=card_account_id,
-                    credit_account_id=200,  # Merchant clearing account
-                    amount=amount_cents,
-                    ledger=CARD_LEDGER,
-                    code=CARD_AUTHORIZATION_CODE,
-                    flags=TransferFlags.PENDING | (TransferFlags.LINKED if foreign_fee > 0 else TransferFlags.NONE),
-                    user_data=0,
-                    timeout=3 * 24 * 3600,  # 3 days
-                    timestamp=0
-                )
-            ]
-            
-            # Add foreign transaction fee if applicable
-            if foreign_fee > 0:
-                transfers.append(
-                    Transfer(
-                        id=auth_id + 1,
-                        debit_account_id=card_account_id,
-                        credit_account_id=2,  # Fee revenue
-                        amount=fee_cents,
-                        ledger=FEE_LEDGER,
-                        code=CARD_FEE_CODE,
-                        flags=TransferFlags.NONE,
-                        user_data=0,
-                        timeout=0,
-                        timestamp=0
-                    )
-                )
-            
-            results = self.tb.client.create_transfers(transfers)
-            
-            if results:
-                error_msg = f"Authorization declined: {results[0]}"
-                logger.error("Authorization failed", error=error_msg)
-                return {
-                    "success": False,
-                    "error": error_msg,
-                    "status": "declined"
-                }
-            
-            logger.info("Authorization approved",
-                       auth_id=auth_id,
-                       amount_cents=amount_cents)
-            
-        except Exception as e:
-            logger.error("Authorization exception", error=str(e))
-            return {
-                "success": False,
-                "error": str(e),
-                "status": "declined"
-            }
-        
+            clearing = int(os.environ.get("CARD_CLEARING_ACCOUNT_ID", ""))
+            amount_cents = self.tb.to_cents(amount)
+        except (ValueError, TypeError):
+            return {"success": False, "error": "Invalid amount or clearing configuration"}
+        if (not 0 < clearing < (1 << 128) - 1 or clearing == card_account_id
+                or type(card_account_id) is not int or not 0 < card_account_id < (1 << 128) - 1
+                or not 0 < amount_cents < (1 << 128) - 1):
+            return {"success": False, "error": "Invalid account or amount"}
+        auth_id = uuid.uuid4().int
+        foreign_fee = Decimal("0")
+        error = self.tb.create_pending_transfer(
+            auth_id, card_account_id, clearing, amount_cents,
+            CARD_LEDGER, CARD_AUTHORIZATION_CODE, timeout_seconds=3 * 24 * 3600,
+        )
+        if error is not None:
+            return {"success": False, "auth_id": auth_id, "status": "review_required",
+                    "error": "Check the ledger before retrying authorization"}
+
         # Store authorization
         self.authorizations[auth_id] = {
             "auth_id": auth_id,
             "card_id": card_id,
             "card_account_id": card_account_id,
+            "amount_cents": amount_cents,
             "amount": float(amount),
             "foreign_fee": float(foreign_fee),
             "merchant_name": merchant_name,
@@ -188,7 +140,20 @@ class CardServiceTigerBeetle:
         if auth["status"] != "pending":
             return {"success": False, "error": f"Invalid status: {auth['status']}"}
         
-        # Update authorization status
+        try:
+            capture = auth["amount_cents"] if final_amount is None else self.tb.to_cents(final_amount)
+        except (KeyError, ValueError, TypeError):
+            return {"success": False, "error": "Invalid capture amount or legacy authorization"}
+        if not 0 < capture <= auth["amount_cents"]:
+            return {"success": False, "error": "Capture outside authorized amount"}
+        post_id = self.tb.generate_transfer_id("card-capture", str(auth_id))
+        auth["post_id"] = post_id
+        auth["status"] = "review_required"
+        error = self.tb.post_pending_transfer(post_id, auth_id, 0 if final_amount is None else capture)
+        if error is not None:
+            return {"success": False, "status": "review_required", "post_id": post_id,
+                    "error": "Capture unconfirmed. Reconcile the ledger before retrying."}
+        auth["captured_cents"] = capture
         auth["status"] = "settled"
         auth["settled_at"] = datetime.now().isoformat()
         
@@ -199,6 +164,8 @@ class CardServiceTigerBeetle:
             "success": True,
             "auth_id": auth_id,
             "status": "settled",
+            "post_id": post_id,
+            "captured_cents": capture,
             "original_amount": auth["amount"],
             "final_amount": float(final_amount) if final_amount else auth["amount"],
             "settled_at": auth["settled_at"],
