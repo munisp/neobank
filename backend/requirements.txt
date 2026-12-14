@@ -94,4 +94,6 @@ opensearch-py>=2.5.0      # search/analytics indexing
 # fluvio                  # edge stream ingestion (install in edge images)
 # dapr>=1.13              # service mesh client (HTTP sidecar used by default)
 pyiceberg==0.10.0
+pyiceberg-core==0.6.0
+pyarrow==18.1.0
 qrcode==8.2

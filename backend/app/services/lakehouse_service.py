@@ -9,6 +9,9 @@ from typing import Dict, List, Optional, Any
 from datetime import datetime, timedelta
 from decimal import Decimal
 import pandas as pd
+import pyarrow as pa
+from pyiceberg.expressions import EqualTo, GreaterThanOrEqual, LessThanOrEqual
+from pyiceberg.io.pyarrow import schema_to_pyarrow
 from pyiceberg.catalog import load_catalog
 from pyiceberg.schema import Schema
 from pyiceberg.types import (
@@ -58,9 +61,10 @@ class LakehouseService:
     async def create_namespace(self) -> bool:
         """Create namespace if it doesn't exist"""
         try:
-            if self.catalog:
-                self.catalog.create_namespace(self.namespace)
-                logger.info("namespace_created", namespace=self.namespace)
+            if not self.catalog:
+                return False
+            self.catalog.create_namespace_if_not_exists(self.namespace)
+            logger.info("namespace_created", namespace=self.namespace)
             return True
         except Exception as e:
             logger.warning("namespace_exists_or_error", namespace=self.namespace, error=str(e))
@@ -199,16 +203,17 @@ class LakehouseService:
             
             table = self.catalog.load_table(f"{self.namespace}.{table_name}")
             
-            # Convert to pandas DataFrame
-            df = pd.DataFrame(data)
-            
-            # Append to table
-            table.append(df)
-            
+            schema = schema_to_pyarrow(table.schema())
+            for row in data:
+                for field in schema:
+                    if not field.nullable and row.get(field.name) is None:
+                        raise ValueError("Missing required Iceberg field " + field.name)
+            table.append(pa.Table.from_pylist(data, schema=schema))
+
             logger.info("data_appended", table=table_name, rows=len(data))
             return True
         except Exception as e:
-            logger.error("data_append_failed", table=table_name, error=str(e))
+            logger.error("data_append_failed", table=table_name, error=type(e).__name__)
             return False
     
     async def query_data(
@@ -237,22 +242,13 @@ class LakehouseService:
             
             table = self.catalog.load_table(f"{self.namespace}.{table_name}")
             
-            # Time-travel query if snapshot_id provided
-            if snapshot_id:
-                table = table.snapshot(snapshot_id)
-            
-            # Scan table
-            scan = table.scan(limit=limit)
-            
-            # Apply filters if provided
-            if filters:
-                for field, value in filters.items():
-                    scan = scan.filter(field == value)
-            
-            # Convert to pandas and then to dict
-            df = scan.to_pandas()
-            result = df.to_dict('records')
-            
+            if snapshot_id is not None and table.snapshot_by_id(snapshot_id) is None:
+                return []
+            scan = table.scan(limit=limit, snapshot_id=snapshot_id)
+            for field, value in (filters or {}).items():
+                scan = scan.filter(EqualTo(field, value))
+            result = scan.to_arrow().to_pylist()
+
             logger.info("data_queried", table=table_name, rows=len(result))
             return result
         except Exception as e:
@@ -322,37 +318,20 @@ class LakehouseService:
             
             # Apply date filters
             if start_date:
-                scan = scan.filter("timestamp" >= start_date)
+                scan = scan.filter(GreaterThanOrEqual("timestamp", start_date))
             if end_date:
-                scan = scan.filter("timestamp" <= end_date)
+                scan = scan.filter(LessThanOrEqual("timestamp", end_date))
             
             # Convert to pandas for aggregation
             df = scan.to_pandas()
             
-            # Perform aggregation
+            operations = {"sum":"sum", "avg":"mean", "min":"min", "max":"max", "count":"count"}
+            operation = operations[aggregation]
             if group_by:
-                if aggregation == "sum":
-                    result = df.groupby(group_by)[metric_field].sum().reset_index()
-                elif aggregation == "avg":
-                    result = df.groupby(group_by)[metric_field].mean().reset_index()
-                elif aggregation == "count":
-                    result = df.groupby(group_by)[metric_field].count().reset_index()
-                elif aggregation == "min":
-                    result = df.groupby(group_by)[metric_field].min().reset_index()
-                elif aggregation == "max":
-                    result = df.groupby(group_by)[metric_field].max().reset_index()
-                else:
-                    result = df.groupby(group_by)[metric_field].sum().reset_index()
+                result = df.groupby(group_by)[metric_field].agg(operation).reset_index()
             else:
-                if aggregation == "sum":
-                    result = pd.DataFrame([{metric_field: df[metric_field].sum()}])
-                elif aggregation == "avg":
-                    result = pd.DataFrame([{metric_field: df[metric_field].mean()}])
-                elif aggregation == "count":
-                    result = pd.DataFrame([{metric_field: df[metric_field].count()}])
-                else:
-                    result = pd.DataFrame([{metric_field: df[metric_field].sum()}])
-            
+                result = pd.DataFrame([{metric_field: df[metric_field].agg(operation)}])
+
             logger.info("aggregation_completed", table=table_name, aggregation=aggregation)
             return result.to_dict('records')
         except Exception as e:
