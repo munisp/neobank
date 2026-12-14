@@ -5,7 +5,8 @@ Handles USSD gateway callbacks from Africa's Talking, Infobip, and other provide
 Provides endpoints for USSD session management.
 """
 
-from fastapi import APIRouter, Form, Request, HTTPException
+from app.services.channel_backend import verified_callback, config
+from fastapi import Depends, APIRouter, Form, Request, HTTPException
 from fastapi.responses import PlainTextResponse
 from typing import Optional
 import structlog
@@ -17,7 +18,7 @@ logger = structlog.get_logger()
 router = APIRouter(prefix="/ussd", tags=["USSD Banking"])
 
 
-@router.post("/callback", response_class=PlainTextResponse)
+@router.post("/callback", response_class=PlainTextResponse, dependencies=[Depends(verified_callback)])
 async def ussd_callback(
     sessionId: str = Form(...),
     phoneNumber: str = Form(...),
@@ -41,12 +42,7 @@ async def ussd_callback(
     Returns:
         USSD response in Africa's Talking format (CON/END prefix)
     """
-    logger.info(
-        "USSD callback received",
-        session_id=sessionId,
-        phone=phoneNumber[-4:],
-        service_code=serviceCode
-    )
+    logger.info("Verified callback")
     
     try:
         response = await ussd_service.handle_request(
@@ -58,12 +54,12 @@ async def ussd_callback(
         
         return response.to_africas_talking()
         
-    except Exception as e:
-        logger.error("USSD callback error", error=str(e))
+    except Exception:
+        logger.error("USSD callback error")
         return "END An error occurred. Please try again."
 
 
-@router.post("/infobip/callback", response_class=PlainTextResponse)
+@router.post("/infobip/callback", response_class=PlainTextResponse, dependencies=[Depends(verified_callback)])
 async def infobip_ussd_callback(request: Request):
     """
     Infobip USSD callback endpoint
@@ -87,16 +83,20 @@ async def infobip_ussd_callback(request: Request):
         
         return response.message
         
-    except Exception as e:
-        logger.error("Infobip USSD callback error", error=str(e))
+    except Exception:
+        logger.error("Infobip USSD callback error")
         return "An error occurred. Please try again."
 
 
 @router.get("/health")
 async def ussd_health():
     """Health check for USSD service"""
+    try:
+        config()
+    except ValueError:
+        raise HTTPException(503, "Channel unavailable") from None
     return {
-        "status": "healthy",
+        "status": "configured",
         "service": "ussd",
         "active_sessions": len(ussd_service.sessions)
     }

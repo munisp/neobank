@@ -5,11 +5,13 @@ Handles SMS gateway callbacks and provides SMS banking endpoints.
 Supports Africa's Talking, Twilio, Infobip, and Termii.
 """
 
-from fastapi import APIRouter, Form, Request, HTTPException
+from app.services.channel_backend import verified_callback, config
+from fastapi import Depends, APIRouter, Form, Request, HTTPException
 from fastapi.responses import PlainTextResponse
 from typing import Optional
 from datetime import datetime
 import structlog
+from xml.sax.saxutils import escape
 
 from app.services.sms_banking_service import (
     sms_banking_service,
@@ -22,7 +24,7 @@ logger = structlog.get_logger()
 router = APIRouter(prefix="/sms", tags=["SMS Banking"])
 
 
-@router.post("/callback/africas-talking", response_class=PlainTextResponse)
+@router.post("/callback/africas-talking", response_class=PlainTextResponse, dependencies=[Depends(verified_callback)])
 async def africas_talking_callback(
     from_: str = Form(..., alias="from"),
     to: str = Form(...),
@@ -36,11 +38,7 @@ async def africas_talking_callback(
     
     Receives incoming SMS from Africa's Talking gateway.
     """
-    logger.info(
-        "SMS received from Africa's Talking",
-        sender=from_[-4:],
-        message_id=id
-    )
+    logger.info("Verified callback")
     
     try:
         message = SMSMessage(
@@ -53,16 +51,16 @@ async def africas_talking_callback(
         
         response = await sms_banking_service.handle_incoming_sms(message)
         
-        # Africa's Talking expects empty response for success
-        # The response SMS is sent via their API
+        if not await sms_banking_service._send_sms(response.recipient, response.content):
+            raise ValueError("Delivery unconfirmed")
         return ""
         
-    except Exception as e:
-        logger.error("SMS callback error", error=str(e))
-        return ""
+    except Exception:
+        logger.error("SMS callback error")
+        raise HTTPException(503, "Callback unconfirmed") from None
 
 
-@router.post("/callback/twilio")
+@router.post("/callback/twilio", dependencies=[Depends(verified_callback)])
 async def twilio_callback(
     From: str = Form(...),
     To: str = Form(...),
@@ -76,11 +74,7 @@ async def twilio_callback(
     Receives incoming SMS from Twilio gateway.
     Returns TwiML response.
     """
-    logger.info(
-        "SMS received from Twilio",
-        sender=From[-4:],
-        message_id=MessageSid
-    )
+    logger.info("Verified callback")
     
     try:
         message = SMSMessage(
@@ -96,20 +90,17 @@ async def twilio_callback(
         # Return TwiML response
         twiml = f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-    <Message>{response.content}</Message>
+    <Message>{escape(response.content)}</Message>
 </Response>"""
         
         return PlainTextResponse(content=twiml, media_type="application/xml")
         
-    except Exception as e:
-        logger.error("Twilio SMS callback error", error=str(e))
-        return PlainTextResponse(
-            content='<?xml version="1.0" encoding="UTF-8"?><Response></Response>',
-            media_type="application/xml"
-        )
+    except Exception:
+        logger.error("Twilio SMS callback error")
+        raise HTTPException(503, "Callback unconfirmed") from None
 
 
-@router.post("/callback/infobip")
+@router.post("/callback/infobip", dependencies=[Depends(verified_callback)])
 async def infobip_callback(request: Request):
     """
     Infobip SMS callback endpoint
@@ -121,6 +112,8 @@ async def infobip_callback(request: Request):
         
         results = data.get("results", [])
         
+        if len(results) != 1:
+            raise ValueError("Relay must split callback batches")
         for result in results:
             message = SMSMessage(
                 message_id=result.get("messageId", ""),
@@ -130,16 +123,18 @@ async def infobip_callback(request: Request):
                 provider=SMSProvider.INFOBIP
             )
             
-            await sms_banking_service.handle_incoming_sms(message)
+            response = await sms_banking_service.handle_incoming_sms(message)
+            if not await sms_banking_service._send_sms(response.recipient, response.content):
+                raise ValueError("Delivery unconfirmed")
         
         return {"status": "ok"}
         
-    except Exception as e:
-        logger.error("Infobip SMS callback error", error=str(e))
-        return {"status": "error"}
+    except Exception:
+        logger.error("Infobip SMS callback error")
+        raise HTTPException(503, "Callback unconfirmed") from None
 
 
-@router.post("/callback/termii")
+@router.post("/callback/termii", dependencies=[Depends(verified_callback)])
 async def termii_callback(request: Request):
     """
     Termii SMS callback endpoint (popular in Nigeria)
@@ -161,16 +156,20 @@ async def termii_callback(request: Request):
         
         return {"status": "success", "response": response.content}
         
-    except Exception as e:
-        logger.error("Termii SMS callback error", error=str(e))
-        return {"status": "error"}
+    except Exception:
+        logger.error("Termii SMS callback error")
+        raise HTTPException(503, "Callback unconfirmed") from None
 
 
 @router.get("/health")
 async def sms_health():
     """Health check for SMS service"""
+    try:
+        config()
+    except ValueError:
+        raise HTTPException(503, "Channel unavailable") from None
     return {
-        "status": "healthy",
+        "status": "configured",
         "service": "sms_banking",
         "providers": ["africas_talking", "twilio", "infobip", "termii"]
     }
