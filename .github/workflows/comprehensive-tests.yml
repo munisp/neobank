@@ -89,7 +89,7 @@ jobs:
       - name: Run Python unit tests
         run: |
           cd backend
-          python -m pytest tests/unit/ tests/test_escrow_rules.py tests/test_virtual_escrow.py tests/test_ach_nacha.py tests/test_alt_data.py tests/test_control_tests.py tests/test_credit_decision.py tests/test_mojaloop_interop.py tests/test_trust_fabric.py tests/test_intelligence.py tests/test_permify_integration.py tests/test_feature_integration.py tests/test_intelligence_integration.py -v --cov=app --cov-report=xml --cov-report=html
+          timeout -k 15s 480s python -m pytest -o faulthandler_timeout=90 tests/unit/ tests/test_new_services.py tests/test_deepseek_ocr.py tests/test_escrow_rules.py tests/test_virtual_escrow.py tests/test_ach_nacha.py tests/test_alt_data.py tests/test_control_tests.py tests/test_credit_decision.py tests/test_mojaloop_interop.py tests/test_trust_fabric.py tests/test_intelligence.py tests/test_permify_integration.py tests/test_feature_integration.py tests/test_intelligence_integration.py -v --cov=app --cov-report=xml --cov-report=html
         env:
           REDIS_URL: ${{ env.REDIS_URL }}
 

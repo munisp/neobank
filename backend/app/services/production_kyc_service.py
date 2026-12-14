@@ -26,13 +26,13 @@ from PIL import Image
 import pdf2image
 
 from config.settings import settings
-from database.models import User, KYCRecord, KYCStatus, KYCDocument
+from database.models import User, KYCRecord, KYCStatus
 from app.schemas.kyc import (
     KYCInitiateRequest,
     KYCResponse,
-    KYCDocumentUpload,
     KYCStatusResponse,
-    BiometricVerificationRequest,
+)
+from app.schemas.kyc_compliance import (
     AMLScreeningResult,
     PEPScreeningResult,
     SanctionsScreeningResult
@@ -40,7 +40,6 @@ from app.schemas.kyc import (
 from app.exceptions.kyc import (
     KYCNotFoundError,
     KYCAlreadyCompletedError,
-    InvalidDocumentError,
     KYCProcessingError,
     BiometricVerificationError,
     ComplianceCheckError
@@ -125,12 +124,14 @@ class AMLScreeningService:
                     logger.error("AML screening API error",
                                status_code=response.status_code,
                                response=response.text)
-                    raise ComplianceCheckError(f"AML screening failed: {response.text}")
+                    raise ComplianceCheckError(f"AML screening failed with status {response.status_code}")
                 
                 data = response.json()
                 
                 # Parse results
-                matches = data.get("data", {}).get("hits", [])
+                matches = data["data"]["hits"]
+                if not isinstance(matches, list) or any(not isinstance(m, dict) or type(m.get("score")) not in (float,int) or not 0 <= m["score"] <= 1 for m in matches):
+                    raise ComplianceCheckError("Invalid AML evidence")
                 
                 risk_level = RiskLevel.LOW
                 match_count = len(matches)
@@ -227,11 +228,13 @@ class PEPScreeningService:
                 if response.status_code != 200:
                     logger.error("PEP screening API error",
                                status_code=response.status_code)
-                    raise ComplianceCheckError(f"PEP screening failed: {response.text}")
+                    raise ComplianceCheckError(f"PEP screening failed with status {response.status_code}")
                 
                 data = response.json()
                 
-                is_pep = data.get("is_pep", False)
+                is_pep = data["is_pep"]
+                if type(is_pep) is not bool:
+                    raise ComplianceCheckError("Invalid PEP evidence")
                 pep_level = data.get("pep_level", "none")  # none, low, medium, high
                 
                 status = ComplianceStatus.REVIEW_REQUIRED if is_pep else ComplianceStatus.PASS
@@ -315,11 +318,13 @@ class SanctionsScreeningService:
                 if response.status_code != 200:
                     logger.error("Sanctions screening API error",
                                status_code=response.status_code)
-                    raise ComplianceCheckError(f"Sanctions screening failed: {response.text}")
+                    raise ComplianceCheckError(f"Sanctions screening failed with status {response.status_code}")
                 
                 data = response.json()
                 
-                matches = data.get("matches", [])
+                matches = data["matches"]
+                if not isinstance(matches,list):
+                    raise ComplianceCheckError("Invalid sanctions evidence")
                 is_sanctioned = len(matches) > 0
                 
                 status = ComplianceStatus.FAIL if is_sanctioned else ComplianceStatus.PASS
@@ -412,11 +417,13 @@ class BiometricVerificationService:
                 if response.status_code != 200:
                     logger.error("Face comparison API error",
                                status_code=response.status_code)
-                    raise BiometricVerificationError(f"Face comparison failed: {response.text}")
+                    raise BiometricVerificationError(f"Face comparison failed with status {response.status_code}")
                 
                 data = response.json()
                 
-                similarity_score = data.get("similarity", 0.0)
+                similarity_score = data["similarity"]
+                if type(similarity_score) not in (float,int) or not 0 <= similarity_score <= 1:
+                    raise BiometricVerificationError("Invalid similarity evidence")
                 is_match = similarity_score >= self.similarity_threshold
                 
                 result = {
@@ -471,11 +478,13 @@ class BiometricVerificationService:
                 if response.status_code != 200:
                     logger.error("Liveness verification API error",
                                status_code=response.status_code)
-                    raise BiometricVerificationError(f"Liveness verification failed: {response.text}")
+                    raise BiometricVerificationError(f"Liveness verification failed with status {response.status_code}")
                 
                 data = response.json()
                 
-                is_live = data.get("is_live", False)
+                is_live = data["is_live"]
+                if type(is_live) is not bool:
+                    raise BiometricVerificationError("Invalid liveness evidence")
                 confidence = data.get("confidence", 0.0)
                 
                 result = {
@@ -515,8 +524,7 @@ class ProductionKYCService:
             logger.error("Failed to initialize KYC service - missing API keys", error=str(e))
             raise KYCProcessingError(f"KYC service initialization failed: {str(e)}")
         
-        self.upload_dir = settings.UPLOAD_DIR
-        os.makedirs(self.upload_dir, exist_ok=True)
+
     
     async def initiate_kyc(
         self,
@@ -535,7 +543,7 @@ class ProductionKYCService:
         """
         try:
             # Get user
-            user_result = await self.db.execute(select(User).where(User.id == user_id))
+            user_result = await self.db.execute(select(User).where(User.id == user_id).with_for_update())
             user = user_result.scalar_one_or_none()
             
             if not user:
@@ -544,6 +552,10 @@ class ProductionKYCService:
             if user.kyc_status == KYCStatus.COMPLETED:
                 raise KYCAlreadyCompletedError("KYC already completed")
             
+            if not user.first_name or not user.last_name or not user.country or not user.date_of_birth:
+                raise KYCProcessingError("Complete name, birth date and country required")
+            if user.kyc_status in ("in_progress","pending_review"):
+                raise KYCAlreadyCompletedError("KYC already submitted")
             # Create KYC record
             kyc_record = KYCRecord(
                 user_id=user_id,
@@ -559,23 +571,22 @@ class ProductionKYCService:
             # Perform initial compliance checks
             compliance_results = await self._perform_compliance_checks(
                 user.full_name,
-                user.date_of_birth,
+                user.date_of_birth.date().isoformat(),
                 user.country
             )
             
             # Store compliance results
-            kyc_record.compliance_data = {
-                "aml_screening": compliance_results["aml"].__dict__,
-                "pep_screening": compliance_results["pep"].__dict__,
-                "sanctions_screening": compliance_results["sanctions"].__dict__
-            }
-            
+            kyc_record.verification_data = {"compliance": {
+                key + "_screening": result.model_dump(mode="json")
+                for key, result in compliance_results.items()
+            }}
+
             # Determine if manual review is needed
             manual_review_required = self._requires_manual_review(compliance_results)
             
             if manual_review_required:
-                kyc_record.status = KYCStatus.PENDING_REVIEW
-                kyc_record.review_notes = ["Compliance check requires manual review"]
+                kyc_record.status = "pending_review"
+                kyc_record.reviewer_notes = "Compliance check requires manual review"
             
             # Update user status
             await self.db.execute(
@@ -594,13 +605,14 @@ class ProductionKYCService:
             
             return KYCResponse(
                 kyc_id=str(kyc_record.id),
-                status=kyc_record.status.value,
+                status=kyc_record.status,
                 verification_level=kyc_record.verification_level,
                 manual_review_required=manual_review_required,
                 next_steps=self._get_next_steps(kyc_record.status, manual_review_required)
             )
             
         except (KYCNotFoundError, KYCAlreadyCompletedError):
+            await self.db.rollback()
             raise
         except Exception as e:
             await self.db.rollback()
@@ -642,7 +654,9 @@ class ProductionKYCService:
         pep = compliance_results["pep"]
         sanctions = compliance_results["sanctions"]
         
-        # Automatic rejection for sanctions
+        if any(r.status != "pass" for r in (aml,pep,sanctions)) or aml.risk_level != "low" or aml.match_count:
+            return True
+        # Route sanctions matches to review
         if sanctions.is_sanctioned:
             return True
         
@@ -706,10 +720,10 @@ class ProductionKYCService:
                 )
             
             # Determine overall biometric verification status
-            biometric_verified = face_match_result["is_match"]
+            biometric_verified = bool(liveness_result) and face_match_result["is_match"] is True
             
             if liveness_result:
-                biometric_verified = biometric_verified and liveness_result["is_live"]
+                biometric_verified = biometric_verified and liveness_result["is_live"] is True
             
             result = {
                 "biometric_verified": biometric_verified,
@@ -724,11 +738,13 @@ class ProductionKYCService:
             )
             kyc_record = kyc_result.scalar_one_or_none()
             
+            if not kyc_record or kyc_record.status not in ("in_progress", "pending_review") or (kyc_record.expires_at and kyc_record.expires_at <= datetime.now(timezone.utc)):
+                raise KYCProcessingError("Active KYC submission required")
             if kyc_record:
                 if not kyc_record.verification_data:
                     kyc_record.verification_data = {}
                 
-                kyc_record.verification_data["biometric"] = result
+                kyc_record.verification_data = {**kyc_record.verification_data, "biometric": result}
                 await self.db.commit()
             
             logger.info("Biometric verification completed",
@@ -738,7 +754,8 @@ class ProductionKYCService:
             return result
             
         except Exception as e:
-            logger.error("Biometric verification failed", error=str(e))
+            await self.db.rollback()
+            logger.error("Biometric verification failed", error=type(e).__name__)
             raise BiometricVerificationError(f"Biometric verification failed: {str(e)}")
     
     async def get_kyc_status(self, kyc_id: str) -> KYCStatusResponse:
@@ -754,12 +771,12 @@ class ProductionKYCService:
             
             return KYCStatusResponse(
                 kyc_id=str(kyc_record.id),
-                status=kyc_record.status.value,
+                status=kyc_record.status,
                 verification_level=kyc_record.verification_level,
                 submitted_at=kyc_record.submitted_at,
                 expires_at=kyc_record.expires_at,
-                compliance_data=kyc_record.compliance_data,
-                verification_data=kyc_record.verification_data
+                compliance_data=(kyc_record.verification_data or {}).get("compliance"),
+                verification_data={k:v for k,v in (kyc_record.verification_data or {}).items() if k != "compliance"}
             )
             
         except KYCNotFoundError:

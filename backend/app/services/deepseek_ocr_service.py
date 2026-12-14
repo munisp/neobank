@@ -1,7 +1,7 @@
 """
 DeepSeek-OCR Service
 Multi-language OCR service using DeepSeek-OCR model
-Supports 100+ languages, document parsing, and layout preservation
+Supports configurable language hints, document parsing, and layout preservation
 """
 
 import asyncio
@@ -55,8 +55,9 @@ class DeepSeekOCRConfig:
             "formula": "<image>\n<|grounding|>Extract mathematical formulas from this image."
         }
         
-        # Supported languages (100+)
+        # Language hints. Installed Tesseract models vary by deployment.
         self.supported_languages = [
+            "sw", "am", "ha", "yo", "ig", "zu", "af", "so", "rw", "ti",
             # Latin-based
             "en", "es", "fr", "de", "it", "pt", "nl", "pl", "ro", "cs", "sv", "da", "no", "fi",
             # Cyrillic
@@ -253,7 +254,9 @@ class DeepSeekOCRService:
             text = result_data["choices"][0]["message"]["content"]
             
             # Extract confidence (if available)
-            confidence = 0.95  # Default high confidence for DeepSeek-OCR
+            confidence = result_data["choices"][0].get("confidence", 0.0)
+            if type(confidence) not in (float, int) or not 0 <= confidence <= 1 or not text.strip():
+                raise ValueError("Invalid OCR response")
             
             # Detect language from text
             language = self._detect_language(text)
@@ -288,20 +291,18 @@ class DeepSeekOCRService:
                 import pytesseract
                 
                 # Configure language
-                lang = language if language else "eng"
+                aliases = {"sw":"swa","am":"amh","ha":"hau","yo":"yor","ig":"ibo","zu":"zul","af":"afr","so":"som","rw":"kin","ti":"tir","pt":"por","en":"eng","fr":"fra","ar":"ara"}
+                lang = aliases.get(language, language or "eng")
                 
                 # Perform OCR
                 text = pytesseract.image_to_string(image, lang=lang)
-                confidence = 0.75  # Lower confidence for fallback
+                confidence = 0.0  # String extraction provides no calibrated confidence.
                 
                 logger.info("Fallback OCR completed", engine="tesseract")
                 
             except ImportError:
-                # Ultimate fallback - return placeholder
-                text = "[OCR service unavailable - please configure DeepSeek-OCR API endpoint]"
-                confidence = 0.0
-                logger.warning("No OCR engine available, returning placeholder")
-            
+                raise RuntimeError("No OCR engine available")
+
             return OCRResult(
                 text=text,
                 confidence=confidence,
@@ -319,10 +320,10 @@ class DeepSeekOCRService:
         Simple heuristic-based detection
         """
         # Check for common language patterns
-        if any(ord(c) >= 0x4E00 and ord(c) <= 0x9FFF for c in text[:100]):
-            return "zh"  # Chinese
-        elif any(ord(c) >= 0x3040 and ord(c) <= 0x309F for c in text[:100]):
-            return "ja"  # Japanese
+        if any(0x3040 <= ord(c) <= 0x30FF for c in text[:100]):
+            return "ja"
+        elif any(0x4E00 <= ord(c) <= 0x9FFF for c in text[:100]):
+            return "zh"
         elif any(ord(c) >= 0xAC00 and ord(c) <= 0xD7AF for c in text[:100]):
             return "ko"  # Korean
         elif any(ord(c) >= 0x0600 and ord(c) <= 0x06FF for c in text[:100]):

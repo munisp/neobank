@@ -51,6 +51,7 @@ class TestDeepSeekOCRService:
         mock_response.status_code = 200
         mock_response.json = Mock(return_value={
             "choices": [{
+                "confidence": 0.89,
                 "message": {
                     "content": "This is extracted text from the document."
                 }
@@ -75,7 +76,10 @@ class TestDeepSeekOCRService:
         
         assert isinstance(result, OCRResult)
         assert result.text == "This is extracted text from the document."
-        assert result.confidence > 0
+        assert result.confidence == 0.89
+        mock_response.json.return_value["choices"][0].pop("confidence")
+        unscored = await service.process_image(image_data, prompt_type="document")
+        assert unscored.confidence == 0.0
         assert result.language is not None
     
     @pytest.mark.asyncio
@@ -90,12 +94,20 @@ class TestDeepSeekOCRService:
         img.save(img_bytes, format='PNG')
         image_data = img_bytes.getvalue()
         
-        # Process image (should use fallback)
-        result = await service.process_image(image_data, prompt_type="document")
+        with patch.dict("sys.modules", {"pytesseract": None}):
+            with pytest.raises(RuntimeError, match="No OCR engine"):
+                await service.process_image(image_data)
+        engine = Mock()
+        engine.image_to_string.return_value = "Nome: João Silva"
+        with patch.dict("sys.modules", {"pytesseract": engine}):
+            result = await service.process_image(image_data, language="pt")
+        assert engine.image_to_string.call_args.kwargs["lang"] == "por"
+        assert result.confidence == 0
+        assert result.text == "Nome: João Silva"
         
         assert isinstance(result, OCRResult)
         assert result.text is not None
-        # Fallback returns placeholder or tesseract result
+
     
     @pytest.mark.asyncio
     async def test_extract_table(self):
@@ -110,7 +122,10 @@ class TestDeepSeekOCRService:
         image_data = img_bytes.getvalue()
         
         # Extract table
-        result = await service.extract_table(image_data)
+        engine = Mock()
+        engine.image_to_string.return_value = "A | B"
+        with patch.dict("sys.modules", {"pytesseract": engine}):
+            result = await service.extract_table(image_data)
         
         assert "table" in result
         assert "raw_text" in result

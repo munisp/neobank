@@ -17,7 +17,6 @@ from app.services.document_management_service import (
     DocumentType,
     DocumentStatus
 )
-from app.services.production_kyc_service import ProductionKYCService
 
 logger = structlog.get_logger()
 
@@ -30,7 +29,6 @@ class DeepSeekKYCIntegration:
     
     def __init__(self, db_session: AsyncSession):
         self.db = db_session
-        self.kyc_service = ProductionKYCService()
         self.doc_service = DocumentManagementService(db_session)
         
         logger.info("DeepSeek-KYC integration initialized")
@@ -179,7 +177,7 @@ class DeepSeekKYCIntegration:
             
             # Verify matches
             name_match = self._fuzzy_match(extracted_name, expected_name, threshold=0.8)
-            dob_match = extracted_dob == expected_dob
+            dob_match = bool(expected_dob) and extracted_dob == expected_dob
             
             # Calculate verification score
             verification_score = 0.0
@@ -190,7 +188,7 @@ class DeepSeekKYCIntegration:
             if extracted_id_number:
                 verification_score += 0.2
             
-            verified = verification_score >= 0.7 and document.ocr_confidence >= 0.75
+            verified = bool(name_match and dob_match and extracted_id_number and 0.75 <= (document.ocr_confidence or 0) <= 1)
             
             result = {
                 "document_id": document_id,
@@ -281,18 +279,12 @@ class DeepSeekKYCIntegration:
     def _extract_name(self, text: str) -> Optional[str]:
         """Extract name from text"""
         import re
-        patterns = [
-            r"(?:Name|Full Name)[:\s]+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)+)",
-            r"([A-Z][A-Z]+\s+[A-Z][A-Z]+(?:\s+[A-Z][A-Z]+)?)"
-        ]
-        
-        for pattern in patterns:
-            match = re.search(pattern, text)
-            if match:
-                return match.group(1).strip()
-        
+        for line in text.splitlines():
+            match = re.fullmatch(r"\s*(?:full name|name|nome(?: completo)?|nom complet)\s*:\s*([^\d_:]+)", line, re.I)
+            if match and len(match[1].split()) >= 2:
+                return match[1].strip()
         return None
-    
+
     def _extract_date_of_birth(self, text: str) -> Optional[str]:
         """Extract date of birth"""
         import re
@@ -447,6 +439,8 @@ class DeepSeekKYCIntegration:
         s1 = str1.lower().replace(".", "").replace(",", "")
         s2 = str2.lower().replace(".", "").replace(",", "")
         
+        if not s1.strip() or not s2.strip():
+            return False
         # Exact match
         if s1 == s2:
             return True
@@ -458,6 +452,9 @@ class DeepSeekKYCIntegration:
         if not words1 or not words2:
             return False
         
+        # Missing middle initials merit partial credit only for a loose review threshold.
+        if threshold <= 0.7 and len(words1 & words2) >= 2 and all(len(w)==1 for w in words1 ^ words2):
+            return True
         # Calculate overlap
         overlap = len(words1 & words2)
         similarity = overlap / max(len(words1), len(words2))
