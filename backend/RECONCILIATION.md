@@ -1,0 +1,7 @@
+# Posted customer balances
+
+Use a dedicated database per deployment and apply database/migrations/001_create_event_store.sql before enabling the operator endpoints. Never configure a shared deployment with unrelated tenant administrators. Supply TIGERBEETLE_ADDRESSES and RECONCILIATION_LEDGERS using the actual production ledger identifiers and scales. An illustrative sandbox configuration is {"STN":{"ledger":7,"digits":2}}. Never infer ledger IDs from country codes.
+
+POST /api/v1/reconciliation/run requires an authenticated admin or super_admin. Submit an array of 1–1000 distinct account UUIDs in account_ids or omit it for installations with up to 1000 accounts. The endpoint waits for completion and returns HTTP 200 on success. It compares code 1 customer liabilities using credits posted minus debits posted. It does not reconcile pending holds or change customer balances. Automatic resolution is rejected. Errors roll back the entire run. Read saved observations through the status, discrepancies, list and statistics endpoints. Treat every difference as requiring manual review. A repeated request creates a fresh observation.
+
+Before activation verify ledger code, scale, currency, deployment isolation, schema, identity claims and read timeout with the real operator. Test missing accounts, mismatched balances, concurrent postings, rollback and monitoring of HTTP 503 responses. The integration test uses PostgreSQL and a controlled ledger fixture. It cannot attest a live ledger.

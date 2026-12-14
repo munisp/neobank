@@ -5,24 +5,27 @@ API endpoints for reconciliation operations
 
 from typing import Optional, List
 from uuid import UUID
-from datetime import datetime
-from fastapi import APIRouter, Depends, HTTPException, status, BackgroundTasks
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 import structlog
 
-from fastapi import Request
+from fastapi import Query
+from sqlalchemy import text
+from database.connection import get_db
 from app.middleware.auth import get_current_user
+from app.services.posted_balances import compare
 
 
-def get_reconciliation_service(request: Request, current_user: dict = Depends(get_current_user)):
-    """Only an authorized operator may obtain the durable reconciliation provider."""
-    roles = current_user.get("roles")
-    if not isinstance(roles, list) or not any(role in ("admin", "super_admin") for role in roles):
-        raise HTTPException(status_code=403, detail="Admin access required")
-    factory = getattr(request.app.state, "reconciliation_provider", None)
-    if not callable(factory):
-        raise HTTPException(status_code=503, detail="Reconciliation provider unavailable")
-    return factory()
+def operator(user: dict = Depends(get_current_user)):
+    roles = user.get("roles")
+    if not isinstance(roles, list) or not any(
+        role in ("admin", "super_admin") for role in roles
+    ):
+        raise HTTPException(403, "Admin access required")
+    identity = user.get("user_id") or user.get("sub")
+    if not identity:
+        raise HTTPException(403, "Operator identity required")
+    return identity
 
 
 logger = structlog.get_logger()
@@ -34,24 +37,17 @@ router = APIRouter(prefix="/reconciliation", tags=["reconciliation"])
 # REQUEST/RESPONSE MODELS
 # ============================================================================
 
+
 class ReconciliationRequest(BaseModel):
     """Reconciliation request model"""
-    
-    account_ids: Optional[List[str]] = Field(None, description="Specific accounts to reconcile (None = all)")
-    auto_resolve: bool = Field(True, description="Automatically resolve discrepancies")
-    
-    class Config:
-        json_schema_extra = {
-            "example": {
-                "account_ids": ["acc_123", "acc_456"],
-                "auto_resolve": True
-            }
-        }
+
+    account_ids: Optional[List[UUID]] = Field(None, min_length=1, max_length=1000)
+    auto_resolve: bool = False
 
 
 class ReconciliationResponse(BaseModel):
     """Reconciliation response model"""
-    
+
     reconciliation_id: str
     started_at: str
     completed_at: Optional[str] = None
@@ -61,7 +57,7 @@ class ReconciliationResponse(BaseModel):
     discrepancies_resolved: int
     discrepancies_remaining: int
     status: str
-    
+
     class Config:
         json_schema_extra = {
             "example": {
@@ -73,14 +69,14 @@ class ReconciliationResponse(BaseModel):
                 "discrepancies_found": 5,
                 "discrepancies_resolved": 4,
                 "discrepancies_remaining": 1,
-                "status": "completed"
+                "status": "completed",
             }
         }
 
 
 class DiscrepancyResponse(BaseModel):
     """Discrepancy response model"""
-    
+
     discrepancy_id: str
     reconciliation_id: str
     discrepancy_type: str
@@ -91,7 +87,7 @@ class DiscrepancyResponse(BaseModel):
     detected_at: str
     resolved: bool
     resolution_action: Optional[str] = None
-    
+
     class Config:
         json_schema_extra = {
             "example": {
@@ -104,11 +100,11 @@ class DiscrepancyResponse(BaseModel):
                 "details": {
                     "pg_balance": "1000.00",
                     "tb_balance": "1005.50",
-                    "difference": "5.50"
+                    "difference": "5.50",
                 },
                 "detected_at": "2025-10-31T12:02:15Z",
                 "resolved": True,
-                "resolution_action": "Updated PostgreSQL balance to match TigerBeetle: 1005.50"
+                "resolution_action": "Updated PostgreSQL balance to match TigerBeetle: 1005.50",
             }
         }
 
@@ -117,305 +113,150 @@ class DiscrepancyResponse(BaseModel):
 # ENDPOINTS
 # ============================================================================
 
-@router.post(
-    "/run",
-    response_model=ReconciliationResponse,
-    status_code=status.HTTP_202_ACCEPTED,
-    summary="Run reconciliation",
-    description="Start a full reconciliation between PostgreSQL and TigerBeetle"
-)
+RUNS = """
+SELECT r.id::text AS reconciliation_id, r.started_at, r.completed_at,
+  EXTRACT(EPOCH FROM (r.completed_at-r.started_at))::float AS duration_seconds,
+  r.accounts_checked, r.discrepancies_found, lower(r.status) AS status,
+  (SELECT count(*) FROM discrepancies d WHERE d.reconciliation_run_id=r.id
+    AND d.status IN ('RESOLVED','AUTO_FIXED')) AS discrepancies_resolved
+FROM reconciliation_runs r
+"""
+
+
+def response(row):
+    data = dict(row._mapping)
+    for key in ("started_at", "completed_at"):
+        if data[key]:
+            data[key] = data[key].isoformat()
+    data["discrepancies_remaining"] = (
+        data["discrepancies_found"] - data["discrepancies_resolved"]
+    )
+    return ReconciliationResponse(**data)
+
+
+async def by_id(db, identifier):
+    row = (
+        await db.execute(text(RUNS + " WHERE r.id=:run"), {"run": identifier})
+    ).first()
+    if row is None:
+        raise HTTPException(404, "Unknown reconciliation")
+    return response(row)
+
+
+@router.post("/run", response_model=ReconciliationResponse)
 async def run_reconciliation(
-    request: ReconciliationRequest,
-    background_tasks: BackgroundTasks,
-    current_user: dict = Depends(get_current_user),
-    reconciliation_service = Depends(get_reconciliation_service)
+    request: ReconciliationRequest, actor=Depends(operator), db=Depends(get_db)
 ):
-    """
-    Run reconciliation
-    
-    Starts a full reconciliation process that:
-    - Checks account existence in both systems
-    - Verifies balance consistency
-    - Validates transaction integrity
-    - Detects pending transactions
-    - Auto-resolves discrepancies (if enabled)
-    
-    Requires admin access.
-    """
+    """Compare posted customer balances with TigerBeetle. Never auto-post adjustments."""
+    if request.auto_resolve:
+        raise HTTPException(422, "Financial discrepancies require manual review")
     try:
-        # Check if user has admin role
-        
-        logger.info("Reconciliation requested",
-                   user_id=current_user["user_id"],
-                   account_count=len(request.account_ids) if request.account_ids else "all")
-        
-        # Run reconciliation in background
-        background_tasks.add_task(
-            reconciliation_service.run_full_reconciliation,
-            account_ids=request.account_ids,
-            auto_resolve=request.auto_resolve
-        )
-        
-        return ReconciliationResponse(
-            reconciliation_id=str(reconciliation_service.reconciliation_id),
-            started_at=datetime.utcnow().isoformat(),
-            completed_at=None,
-            duration_seconds=None,
-            accounts_checked=0,
-            discrepancies_found=0,
-            discrepancies_resolved=0,
-            discrepancies_remaining=0,
-            status="running"
-        )
-        
-    except HTTPException:
-        raise
-        
-    except Exception as e:
-        logger.error("Failed to start reconciliation", error=str(e))
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to start reconciliation"
-        )
+        identifier = await compare(db, request.account_ids, actor)
+        outcome = await by_id(db, identifier)
+        await db.commit()
+        return outcome
+    except ValueError:
+        await db.rollback()
+        raise HTTPException(422, "Invalid account selection")
+    except Exception as exc:
+        await db.rollback()
+        logger.warning("Reconciliation unavailable", reason=type(exc).__name__)
+        raise HTTPException(503, "No complete ledger snapshot available")
 
 
-@router.get(
-    "/{reconciliation_id}",
-    response_model=ReconciliationResponse,
-    summary="Get reconciliation status",
-    description="Get the status and results of a reconciliation run"
-)
-async def get_reconciliation_status(
-    reconciliation_id: UUID,
-    current_user: dict = Depends(get_current_user),
-    reconciliation_service = Depends(get_reconciliation_service)
-):
-    """Get reconciliation status"""
-    try:
-        # Check if user has admin role
-        
-        # Get reconciliation from database
-        result = await reconciliation_service.db.execute(
-            """
-            SELECT * FROM reconciliation_runs
-            WHERE reconciliation_id = :reconciliation_id
-            """,
-            {"reconciliation_id": str(reconciliation_id)}
-        )
-        reconciliation = result.first()
-        
-        if not reconciliation:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Reconciliation not found: {reconciliation_id}"
+@router.get("/statistics")
+async def statistics(actor=Depends(operator), db=Depends(get_db)):
+    result = (
+        (
+            await db.execute(
+                text("""
+      SELECT count(*) AS total_runs,
+        count(*) FILTER (WHERE status='COMPLETED') AS completed_runs,
+        count(*) FILTER (WHERE status='FAILED') AS failed_runs,
+        coalesce(sum(accounts_checked),0) AS total_accounts_checked,
+        coalesce(sum(discrepancies_found),0) AS total_discrepancies_found,
+        coalesce(avg(extract(epoch from completed_at-started_at)),0) AS avg_duration_seconds,
+        (SELECT count(*) FROM discrepancies WHERE status IN ('RESOLVED','AUTO_FIXED')) AS total_discrepancies_resolved,
+        (SELECT count(*) FROM discrepancies WHERE status IN ('PENDING','MANUAL_REVIEW')) AS unresolved_discrepancies
+      FROM reconciliation_runs
+    """)
             )
-        
-        return ReconciliationResponse(
-            reconciliation_id=reconciliation.reconciliation_id,
-            started_at=reconciliation.started_at.isoformat(),
-            completed_at=reconciliation.completed_at.isoformat() if reconciliation.completed_at else None,
-            duration_seconds=reconciliation.duration_seconds,
-            accounts_checked=reconciliation.accounts_checked or 0,
-            discrepancies_found=reconciliation.discrepancies_found or 0,
-            discrepancies_resolved=reconciliation.discrepancies_resolved or 0,
-            discrepancies_remaining=(reconciliation.discrepancies_found or 0) - (reconciliation.discrepancies_resolved or 0),
-            status=reconciliation.status
         )
-        
-    except HTTPException:
-        raise
-        
-    except Exception as e:
-        logger.error("Failed to get reconciliation status", error=str(e))
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to get reconciliation status"
-        )
+        .mappings()
+        .one()
+    )
+    return {
+        **result,
+        "unresolved_by_severity": {"high": result["unresolved_discrepancies"]},
+    }
+
+
+@router.get("/")
+async def list_reconciliations(
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    actor=Depends(operator),
+    db=Depends(get_db),
+):
+    rows = await db.execute(
+        text(RUNS + " ORDER BY r.started_at DESC,r.id LIMIT :n OFFSET :skip"),
+        {"n": limit, "skip": offset},
+    )
+    items = [response(r) for r in rows]
+    return {
+        "reconciliations": items,
+        "count": len(items),
+        "limit": limit,
+        "offset": offset,
+    }
+
+
+@router.get("/{reconciliation_id}", response_model=ReconciliationResponse)
+async def get_reconciliation_status(
+    reconciliation_id: UUID, actor=Depends(operator), db=Depends(get_db)
+):
+    return await by_id(db, reconciliation_id)
 
 
 @router.get(
-    "/{reconciliation_id}/discrepancies",
-    response_model=List[DiscrepancyResponse],
-    summary="Get discrepancies",
-    description="Get all discrepancies found during a reconciliation run"
+    "/{reconciliation_id}/discrepancies", response_model=List[DiscrepancyResponse]
 )
 async def get_discrepancies(
     reconciliation_id: UUID,
     resolved: Optional[bool] = None,
     severity: Optional[str] = None,
-    current_user: dict = Depends(get_current_user),
-    reconciliation_service = Depends(get_reconciliation_service)
+    actor=Depends(operator),
+    db=Depends(get_db),
 ):
-    """Get discrepancies for a reconciliation run"""
-    try:
-        # Check if user has admin role
-        
-        # Build query
-        query = """
-            SELECT * FROM discrepancies
-            WHERE reconciliation_id = :reconciliation_id
-        """
-        params = {"reconciliation_id": str(reconciliation_id)}
-        
-        if resolved is not None:
-            query += " AND resolved = :resolved"
-            params["resolved"] = resolved
-        
-        if severity:
-            query += " AND severity = :severity"
-            params["severity"] = severity
-        
-        query += " ORDER BY detected_at DESC"
-        
-        # Execute query
-        result = await reconciliation_service.db.execute(query, params)
-        discrepancies = result.fetchall()
-        
-        return [
-            DiscrepancyResponse(
-                discrepancy_id=d.discrepancy_id,
-                reconciliation_id=d.reconciliation_id,
-                discrepancy_type=d.discrepancy_type,
-                severity=d.severity,
-                account_id=d.account_id,
-                description=d.description,
-                details=d.details,
-                detected_at=d.detected_at.isoformat(),
-                resolved=d.resolved,
-                resolution_action=d.resolution_action
+    await by_id(db, reconciliation_id)
+    if severity is not None and severity != "high":
+        return []
+    rows = await db.execute(
+        text("""
+      SELECT * FROM discrepancies WHERE reconciliation_run_id=:run ORDER BY detected_at DESC
+    """),
+        {"run": reconciliation_id},
+    )
+    output = []
+    for d in rows:
+        done = d.status in ("RESOLVED", "AUTO_FIXED", "IGNORED")
+        if resolved is None or resolved == done:
+            output.append(
+                DiscrepancyResponse(
+                    discrepancy_id=str(d.id),
+                    reconciliation_id=str(reconciliation_id),
+                    discrepancy_type="posted_balance",
+                    severity="high",
+                    account_id=d.account_id,
+                    description="Posted balances differ",
+                    detected_at=d.detected_at.isoformat(),
+                    resolved=done,
+                    resolution_action=d.resolution_method,
+                    details={
+                        "database": str(d.pg_balance),
+                        "ledger": str(d.tb_balance),
+                        "difference": str(d.difference),
+                    },
+                )
             )
-            for d in discrepancies
-        ]
-        
-    except HTTPException:
-        raise
-        
-    except Exception as e:
-        logger.error("Failed to get discrepancies", error=str(e))
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to get discrepancies"
-        )
-
-
-@router.get(
-    "/",
-    summary="List reconciliation runs",
-    description="List recent reconciliation runs"
-)
-async def list_reconciliations(
-    limit: int = 50,
-    offset: int = 0,
-    current_user: dict = Depends(get_current_user),
-    reconciliation_service = Depends(get_reconciliation_service)
-):
-    """List reconciliation runs"""
-    try:
-        # Check if user has admin role
-        
-        result = await reconciliation_service.db.execute(
-            """
-            SELECT * FROM reconciliation_runs
-            ORDER BY started_at DESC
-            LIMIT :limit OFFSET :offset
-            """,
-            {"limit": limit, "offset": offset}
-        )
-        reconciliations = result.fetchall()
-        
-        return {
-            "reconciliations": [
-                {
-                    "reconciliation_id": r.reconciliation_id,
-                    "started_at": r.started_at.isoformat(),
-                    "completed_at": r.completed_at.isoformat() if r.completed_at else None,
-                    "duration_seconds": r.duration_seconds,
-                    "accounts_checked": r.accounts_checked or 0,
-                    "discrepancies_found": r.discrepancies_found or 0,
-                    "discrepancies_resolved": r.discrepancies_resolved or 0,
-                    "status": r.status
-                }
-                for r in reconciliations
-            ],
-            "count": len(reconciliations),
-            "limit": limit,
-            "offset": offset
-        }
-        
-    except HTTPException:
-        raise
-        
-    except Exception as e:
-        logger.error("Failed to list reconciliations", error=str(e))
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to list reconciliations"
-        )
-
-
-@router.get(
-    "/statistics",
-    summary="Get reconciliation statistics",
-    description="Get overall reconciliation statistics"
-)
-async def get_reconciliation_statistics(
-    current_user: dict = Depends(get_current_user),
-    reconciliation_service = Depends(get_reconciliation_service)
-):
-    """Get reconciliation statistics"""
-    try:
-        # Check if user has admin role
-        
-        # Get statistics
-        result = await reconciliation_service.db.execute(
-            """
-            SELECT 
-                COUNT(*) as total_runs,
-                SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) as completed_runs,
-                SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) as failed_runs,
-                SUM(accounts_checked) as total_accounts_checked,
-                SUM(discrepancies_found) as total_discrepancies_found,
-                SUM(discrepancies_resolved) as total_discrepancies_resolved,
-                AVG(duration_seconds) as avg_duration_seconds
-            FROM reconciliation_runs
-            """
-        )
-        stats = result.first()
-        
-        # Get discrepancy breakdown
-        result = await reconciliation_service.db.execute(
-            """
-            SELECT severity, COUNT(*) as count
-            FROM discrepancies
-            WHERE NOT resolved
-            GROUP BY severity
-            """
-        )
-        unresolved_by_severity = {row.severity: row.count for row in result.fetchall()}
-        
-        return {
-            "total_runs": stats.total_runs or 0,
-            "completed_runs": stats.completed_runs or 0,
-            "failed_runs": stats.failed_runs or 0,
-            "total_accounts_checked": stats.total_accounts_checked or 0,
-            "total_discrepancies_found": stats.total_discrepancies_found or 0,
-            "total_discrepancies_resolved": stats.total_discrepancies_resolved or 0,
-            "unresolved_discrepancies": sum(unresolved_by_severity.values()),
-            "unresolved_by_severity": unresolved_by_severity,
-            "average_duration_seconds": round(stats.avg_duration_seconds or 0, 2),
-            "resolution_rate": round(
-                (stats.total_discrepancies_resolved / stats.total_discrepancies_found * 100)
-                if stats.total_discrepancies_found else 0,
-                2
-            )
-        }
-        
-    except HTTPException:
-        raise
-        
-    except Exception as e:
-        logger.error("Failed to get reconciliation statistics", error=str(e))
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to get reconciliation statistics"
-        )
+    return output

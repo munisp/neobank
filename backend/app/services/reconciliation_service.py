@@ -12,9 +12,10 @@ residue for human review — the core ops-productivity pattern.
 from __future__ import annotations
 
 import logging
+from decimal import Decimal, InvalidOperation
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple, Hashable
 
 logger = logging.getLogger(__name__)
 
@@ -25,7 +26,7 @@ class ReconciliationService:
 
     def reconcile(self, source_records: List[Dict[str, Any]],
                   target_records: List[Dict[str, Any]],
-                  key_fn: Callable[[Dict[str, Any]], Optional[str]],
+                  key_fn: Callable[[Dict[str, Any]], Optional[Hashable]],
                   amount_fn: Optional[Callable[[Dict[str, Any]], float]] = None,
                   amount_tolerance: float = 0.01) -> Dict[str, Any]:
         """Match source -> target on key (and amount within tolerance if given).
@@ -33,7 +34,7 @@ class ReconciliationService:
         Returns matched pairs plus both unmatched sides — the only items a
         human ever needs to see.
         """
-        index: Dict[str, List[int]] = {}
+        index: Dict[Hashable, List[int]] = {}
         for i, t in enumerate(target_records):
             k = key_fn(t)
             if k is not None:
@@ -74,12 +75,29 @@ class ReconciliationService:
     async def reconcile_ach_returns(self, parsed_returns: List[Dict[str, Any]],
                                     transfers: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
         """Match Addenda99 returns (by trace number) to outbound transfers."""
+        def key(record):
+            trace = record.get("trace_number")
+            if not isinstance(trace, str) or not trace.strip():
+                return None
+            try:
+                explicit = "amount_cents" in record
+                amount = Decimal(str(record["amount_cents" if explicit else "amount"]))
+                if not amount.is_finite() or not 0 < amount < 10**12:
+                    return None
+                cents = amount if explicit else amount * 100
+                if cents != cents.to_integral_value():
+                    return None
+                if explicit and "amount" in record and Decimal(str(record["amount"])) != cents / 100:
+                    return None
+            except (KeyError, InvalidOperation, ValueError):
+                return None
+            currency = record.get("currency", "USD")
+            if not isinstance(currency,str) or not currency.isascii() or len(currency)!=3 or not currency.isalpha():
+                return None
+            return (trace.strip(), currency.upper(), int(cents))
+
         transfer_list = [{**v, "ach_id": k} for k, v in transfers.items()]
-        result = self.reconcile(
-            parsed_returns, transfer_list,
-            key_fn=lambda r: r.get("trace_number"),
-            amount_fn=lambda r: float(r.get("amount_cents", r.get("amount", 0)) or 0),
-            amount_tolerance=1.0)
+        result = self.reconcile(parsed_returns, transfer_list, key_fn=key)
         run = await self._record_run("ach_returns", result)
         return {**result, "run_id": run["run_id"]}
 
