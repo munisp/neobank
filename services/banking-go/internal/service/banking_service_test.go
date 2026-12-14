@@ -1,6 +1,7 @@
 package service
 
 import (
+	"math"
 	"testing"
 )
 
@@ -135,6 +136,7 @@ func TestAmountFormatting(t *testing.T) {
 		currency string
 		expected string
 	}{
+		{999.999, "NGN", "NGN 1,000.00"},
 		{1000.00, "NGN", "NGN 1,000.00"},
 		{1234567.89, "NGN", "NGN 1,234,567.89"},
 		{0.50, "NGN", "NGN 0.50"},
@@ -152,11 +154,11 @@ func TestAmountFormatting(t *testing.T) {
 }
 
 func formatAmount(amount float64, currency string) string {
-	intPart := int64(amount)
-	decPart := int64((amount - float64(intPart)) * 100)
-	
+	minor := int64(math.Round(amount * 100))
+	intPart, decPart := minor/100, minor%100
+
 	intStr := formatWithCommas(intPart)
-	
+
 	return currency + " " + intStr + "." + padLeft(decPart, 2)
 }
 
@@ -164,7 +166,7 @@ func formatWithCommas(n int64) string {
 	if n < 1000 {
 		return intToString(n)
 	}
-	
+
 	result := ""
 	for n > 0 {
 		if result != "" {

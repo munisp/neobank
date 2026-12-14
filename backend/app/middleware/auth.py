@@ -2,7 +2,7 @@
 Authentication middleware for NeoBank API
 Implements JWT-based authentication with role-based access control
 """
-import os
+from config.settings import settings
 import jwt
 from datetime import datetime, timedelta, timezone
 from typing import Optional, List, Dict, Any
@@ -21,14 +21,10 @@ logger = structlog.get_logger()
 security = HTTPBearer()
 
 # JWT Configuration
-JWT_SECRET = os.environ.get("JWT_SECRET")
+JWT_SECRET = settings.JWT_SECRET_KEY
 JWT_ALGORITHM = "HS256"
 JWT_EXPIRATION_HOURS = 24
 JWT_REFRESH_EXPIRATION_DAYS = 30
-
-if not JWT_SECRET:
-    logger.warning("JWT_SECRET not set in environment variables. Using default (INSECURE for production)")
-    JWT_SECRET = "INSECURE_DEFAULT_SECRET_CHANGE_IN_PRODUCTION"
 
 
 class TokenType:
@@ -107,6 +103,8 @@ def create_access_token(user_id: str, email: str, roles: List[str],
     }
     
     if additional_claims:
+        if (set(payload) | {"aud", "iss", "jti"}) & additional_claims.keys():
+            raise ValueError("Additional claims cannot replace protected token fields")
         payload.update(additional_claims)
     
     token = jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)

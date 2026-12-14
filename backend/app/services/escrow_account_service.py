@@ -9,6 +9,7 @@ using the enhanced TigerBeetle client with:
 - No virtual fallbacks (fail-fast in production)
 """
 import uuid
+import httpx
 import os
 from decimal import Decimal
 from typing import Optional, Dict, Any, List
@@ -56,6 +57,14 @@ class EscrowTransactionType(str, Enum):
     DISPUTE_RESOLVE = "dispute_resolve"
 
 
+def _customer_ledger() -> int:
+    """Require an operator-supplied ledger mapping before any customer posting."""
+    value = os.getenv("ESCROW_CUSTOMER_LEDGER_ID", "")
+    if not value.isascii() or not value.isdecimal() or len(value) > 10 or not 0 < int(value) <= 0xFFFFFFFF:
+        raise RuntimeError("A valid ESCROW_CUSTOMER_LEDGER_ID is required")
+    return int(value)
+
+
 class EscrowAccountService:
     """
     Enhanced escrow service using TigerBeetle native client.
@@ -69,6 +78,8 @@ class EscrowAccountService:
     
     def __init__(self):
         self.tb = tigerbeetle_client
+        self.tigerbeetle_url = settings.TIGERBEETLE_URL.rstrip("/")
+        self.timeout = 15.0
         # Platform accounts use deterministic IDs
         self.platform_fee_account_id = string_to_u128("escrow:platform_fee:001")
         self.insurance_account_id = string_to_u128("escrow:insurance:001")
@@ -217,7 +228,7 @@ class EscrowAccountService:
             "user_data_64": 0,
             "user_data_32": 0,
             "timeout": 0,
-            "ledger": TigerBeetleLedger.ESCROW_HOLDING.value,
+            "ledger": Ledger.ESCROW_HOLDING,
             "code": 1,  # Fund escrow
             "flags": 0,
             "timestamp": 0
@@ -235,7 +246,7 @@ class EscrowAccountService:
                 "user_data_64": 0,
                 "user_data_32": 0,
                 "timeout": 0,
-                "ledger": TigerBeetleLedger.ESCROW_FEES.value,
+                "ledger": Ledger.ESCROW_FEES,
                 "code": 2,  # Platform fee
                 "flags": 0,
                 "timestamp": 0
@@ -253,7 +264,7 @@ class EscrowAccountService:
                 "user_data_64": 0,
                 "user_data_32": 0,
                 "timeout": 0,
-                "ledger": TigerBeetleLedger.ESCROW_INSURANCE.value,
+                "ledger": Ledger.ESCROW_INSURANCE,
                 "code": 3,  # Insurance premium
                 "flags": 0,
                 "timestamp": 0
@@ -345,7 +356,7 @@ class EscrowAccountService:
             "user_data_64": 0,
             "user_data_32": 0,
             "timeout": 0,
-            "ledger": TigerBeetleLedger.CUSTOMER_ACCOUNTS.value,
+            "ledger": _customer_ledger(),
             "code": 10,  # Release funds
             "flags": 0,
             "timestamp": 0
@@ -363,7 +374,7 @@ class EscrowAccountService:
                 "user_data_64": 0,
                 "user_data_32": 0,
                 "timeout": 0,
-                "ledger": TigerBeetleLedger.ESCROW_FEES.value,
+                "ledger": Ledger.ESCROW_FEES,
                 "code": 11,  # Seller fee deduction
                 "flags": 0,
                 "timestamp": 0
@@ -451,7 +462,7 @@ class EscrowAccountService:
             "user_data_64": 0,
             "user_data_32": 0,
             "timeout": 0,
-            "ledger": TigerBeetleLedger.CUSTOMER_ACCOUNTS.value,
+            "ledger": _customer_ledger(),
             "code": 20,  # Refund
             "flags": 0,
             "timestamp": 0
@@ -469,7 +480,7 @@ class EscrowAccountService:
                 "user_data_64": 0,
                 "user_data_32": 0,
                 "timeout": 0,
-                "ledger": TigerBeetleLedger.ESCROW_FEES.value,
+                "ledger": Ledger.ESCROW_FEES,
                 "code": 21,  # Fee refund
                 "flags": 0,
                 "timestamp": 0
@@ -557,7 +568,7 @@ class EscrowAccountService:
                 "user_data_64": 0,
                 "user_data_32": 0,
                 "timeout": 0,
-                "ledger": TigerBeetleLedger.CUSTOMER_ACCOUNTS.value,
+                "ledger": _customer_ledger(),
                 "code": 30,  # Milestone release
                 "flags": 0,
                 "timestamp": 0
@@ -573,7 +584,7 @@ class EscrowAccountService:
                 "user_data_64": 0,
                 "user_data_32": 0,
                 "timeout": 0,
-                "ledger": TigerBeetleLedger.ESCROW_FEES.value,
+                "ledger": Ledger.ESCROW_FEES,
                 "code": 31,  # Milestone fee
                 "flags": 0,
                 "timestamp": 0
@@ -660,7 +671,7 @@ class EscrowAccountService:
             "user_data_64": 0,
             "user_data_32": 0,
             "timeout": 0,
-            "ledger": TigerBeetleLedger.ESCROW_DISPUTES.value,
+            "ledger": Ledger.ESCROW_DISPUTES,
             "code": 40,  # Dispute hold
             "flags": 0,
             "timestamp": 0
@@ -747,7 +758,7 @@ class EscrowAccountService:
                 "user_data_64": 0,
                 "user_data_32": 0,
                 "timeout": 0,
-                "ledger": TigerBeetleLedger.CUSTOMER_ACCOUNTS.value,
+                "ledger": _customer_ledger(),
                 "code": 50,  # Dispute resolution - buyer
                 "flags": 0,
                 "timestamp": 0
@@ -765,7 +776,7 @@ class EscrowAccountService:
                 "user_data_64": 0,
                 "user_data_32": 0,
                 "timeout": 0,
-                "ledger": TigerBeetleLedger.CUSTOMER_ACCOUNTS.value,
+                "ledger": _customer_ledger(),
                 "code": 51,  # Dispute resolution - seller
                 "flags": 0,
                 "timestamp": 0

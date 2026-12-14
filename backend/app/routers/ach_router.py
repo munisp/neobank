@@ -10,7 +10,7 @@ import logging
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
-from app.middleware.auth_middleware import get_current_user
+from app.middleware.auth import get_current_user
 from app.services import ach_sidecar_client as ach_sidecar
 from app.services.ach_processing_service import ACHProcessingService
 
@@ -64,12 +64,15 @@ async def ingest_return_file(
     current_user: dict = Depends(get_current_user),
 ):
     """Ingest an inbound bank return file: parse and process every return."""
+    roles = current_user.get("roles")
+    if not isinstance(roles, list) or not any(r in ("admin", "super_admin", "operations") for r in roles):
+        raise HTTPException(status_code=403, detail="Return ingestion requires an operator")
     _check_size(payload.file_content)
     result = await ach_service.ingest_return_file(payload.file_content)
     if not result.get("success"):
         raise HTTPException(status_code=503, detail=result.get("error", "ingest failed"))
     logger.info("ach_returns_ingested", extra={
         "returns_found": result.get("returns_found"),
-        "user_id": current_user.get("id") or current_user.get("sub"),
+        "user_id": current_user["user_id"],
     })
     return result

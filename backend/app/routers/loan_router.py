@@ -7,7 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession  # noqa: E402
 from app.middleware.auth import get_current_user  # noqa: E402
 from app.services.credit_decision_service import gate_credit_application  # noqa: E402
 from database.connection import get_db  # noqa: E402
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 import httpx
 import structlog
 

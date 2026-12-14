@@ -8,47 +8,37 @@ import pytest
 import pytest_asyncio
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine, async_sessionmaker
-from sqlalchemy.pool import StaticPool
+from sqlalchemy import text
+from sqlalchemy.pool import NullPool
+from uuid import uuid4
 
 from app.main import app
 from database.models import Base
 from database.connection import get_db
 from config.settings import settings
 
-# Test database URL (in-memory SQLite for speed)
-TEST_DATABASE_URL = "sqlite+aiosqlite:///:memory:"
-
-# Create test engine
-test_engine = create_async_engine(
-    TEST_DATABASE_URL,
-    poolclass=StaticPool,
-    connect_args={"check_same_thread": False},
-    echo=False
-)
-
-# Create test session factory
-TestSessionLocal = async_sessionmaker(
-    test_engine,
-    class_=AsyncSession,
-    expire_on_commit=False
-)
-
-
 @pytest_asyncio.fixture
 async def test_db() -> AsyncGenerator[AsyncSession, None]:
-    """Create test database session"""
-    
-    # Create tables
-    async with test_engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-    
-    # Create session
-    async with TestSessionLocal() as session:
-        yield session
-    
-    # Clean up
-    async with test_engine.begin() as conn:
-        await conn.run_sync(Base.metadata.drop_all)
+    """Use a disposable PostgreSQL schema. Never modify the public schema."""
+    url = os.environ.get("NEOBANK_TEST_DATABASE_URL")
+    if not url or not url.startswith("postgresql+asyncpg://"):
+        pytest.fail("Set NEOBANK_TEST_DATABASE_URL to a disposable PostgreSQL fixture")
+    name = "test_" + uuid4().hex
+    engine = create_async_engine(url, poolclass=NullPool, connect_args={
+        "server_settings": {"search_path": name},
+    })
+    try:
+        async with engine.begin() as conn:
+            await conn.execute(text(f"CREATE SCHEMA {name}"))
+            await conn.run_sync(Base.metadata.create_all)
+        async with AsyncSession(engine, expire_on_commit=False) as session:
+            yield session
+    finally:
+        try:
+            async with engine.begin() as conn:
+                await conn.execute(text(f"DROP SCHEMA IF EXISTS {name} CASCADE"))
+        finally:
+            await engine.dispose()
 
 
 @pytest_asyncio.fixture
@@ -349,7 +339,8 @@ def setup_test_environment(monkeypatch):
     """Set up test environment variables"""
     monkeypatch.setenv("ENVIRONMENT", "test")
     monkeypatch.setenv("DEBUG", "true")
-    monkeypatch.setenv("DATABASE_URL", TEST_DATABASE_URL)
+    if os.getenv("NEOBANK_TEST_DATABASE_URL"):
+        monkeypatch.setenv("DATABASE_URL", os.environ["NEOBANK_TEST_DATABASE_URL"])
     monkeypatch.setenv("JWT_SECRET_KEY", "test_secret_key_for_testing_only")
     monkeypatch.setenv("SECRET_KEY", "test_secret_key")
 

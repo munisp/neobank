@@ -93,7 +93,7 @@ class TestTransferSagaSuccess:
         ]
         
         mock_pg_service.create_balance_reservation.return_value = {
-            "reservation_id": "res_123"
+            "reservation_id": str(uuid4())
         }
         
         mock_tigerbeetle_service.create_transfer.return_value = {
@@ -254,7 +254,7 @@ class TestTransferSagaCompensation:
         ]
         
         mock_pg_service.create_balance_reservation.return_value = {
-            "reservation_id": "res_123"
+            "reservation_id": str(uuid4())
         }
         
         # TigerBeetle fails
@@ -312,7 +312,7 @@ class TestTransferSagaRetry:
         ]
         
         mock_pg_service.create_balance_reservation.return_value = {
-            "reservation_id": "res_123"
+            "reservation_id": str(uuid4())
         }
         
         # TigerBeetle fails twice, then succeeds

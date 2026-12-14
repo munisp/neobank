@@ -25,7 +25,7 @@ from sqlalchemy.sql import func
 Base = declarative_base()
 
 # Canonical password hashing context (bcrypt)
-pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto", bcrypt__truncate_error=True)
 
 
 def utcnow() -> datetime:

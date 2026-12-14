@@ -5,7 +5,7 @@ import os
 import secrets
 from typing import Optional, List
 from pydantic_settings import BaseSettings
-from pydantic import validator, PostgresDsn
+from pydantic import AliasChoices, Field, validator, PostgresDsn
 from functools import lru_cache
 
 
@@ -111,11 +111,11 @@ class Settings(BaseSettings):
             return v
         return PostgresDsn.build(
             scheme="postgresql+asyncpg",
-            user=values.get("DB_USER"),
+            username=values.get("DB_USER"),
             password=values.get("DB_PASSWORD"),
             host=values.get("DB_HOST"),
-            port=str(values.get("DB_PORT")),
-            path=f"/{values.get('DB_NAME') or ''}",
+            port=int(values.get("DB_PORT")),
+            path=f"{values.get('DB_NAME') or ''}",
         )
     
     @validator("ALLOWED_ORIGINS", pre=True)
@@ -203,10 +203,14 @@ class ProductionSettings(Settings):
     """Production environment settings"""
     ENVIRONMENT: str = "production"
     
+    # Never generate independent production signing keys on worker startup.
+    SECRET_KEY: str = Field(...)
+    JWT_SECRET_KEY: str = Field(..., validation_alias=AliasChoices("JWT_SECRET_KEY", "JWT_SECRET"))
+
     # Strict security for production
     @validator("SECRET_KEY", "JWT_SECRET_KEY")
     def validate_secrets(cls, v):
-        if v == "changeme" or len(v) < 32:
+        if len(v.strip()) < 32 or len(set(v)) < 8:
             raise ValueError("Production secrets must be secure and at least 32 characters")
         return v
 

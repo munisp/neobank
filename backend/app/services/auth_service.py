@@ -27,7 +27,7 @@ from app.exceptions.auth import (
 logger = structlog.get_logger()
 
 # Password hashing context
-pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto", bcrypt__truncate_error=True)
 
 
 class AuthService:

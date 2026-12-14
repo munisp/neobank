@@ -5,12 +5,25 @@ API endpoints for reconciliation operations
 
 from typing import Optional, List
 from uuid import UUID
+from datetime import datetime
 from fastapi import APIRouter, Depends, HTTPException, status, BackgroundTasks
 from pydantic import BaseModel, Field
 import structlog
 
-from app.services.reconciliation_service import get_reconciliation_service
-from app.middleware.auth import require_auth, get_current_user
+from fastapi import Request
+from app.middleware.auth import get_current_user
+
+
+def get_reconciliation_service(request: Request, current_user: dict = Depends(get_current_user)):
+    """Only an authorized operator may obtain the durable reconciliation provider."""
+    roles = current_user.get("roles")
+    if not isinstance(roles, list) or not any(role in ("admin", "super_admin") for role in roles):
+        raise HTTPException(status_code=403, detail="Admin access required")
+    factory = getattr(request.app.state, "reconciliation_provider", None)
+    if not callable(factory):
+        raise HTTPException(status_code=503, detail="Reconciliation provider unavailable")
+    return factory()
+
 
 logger = structlog.get_logger()
 
@@ -131,11 +144,6 @@ async def run_reconciliation(
     """
     try:
         # Check if user has admin role
-        if current_user.get("role") not in ["admin", "super_admin"]:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Admin access required"
-            )
         
         logger.info("Reconciliation requested",
                    user_id=current_user["user_id"],
@@ -185,11 +193,6 @@ async def get_reconciliation_status(
     """Get reconciliation status"""
     try:
         # Check if user has admin role
-        if current_user.get("role") not in ["admin", "super_admin"]:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Admin access required"
-            )
         
         # Get reconciliation from database
         result = await reconciliation_service.db.execute(
@@ -246,11 +249,6 @@ async def get_discrepancies(
     """Get discrepancies for a reconciliation run"""
     try:
         # Check if user has admin role
-        if current_user.get("role") not in ["admin", "super_admin"]:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Admin access required"
-            )
         
         # Build query
         query = """
@@ -314,11 +312,6 @@ async def list_reconciliations(
     """List reconciliation runs"""
     try:
         # Check if user has admin role
-        if current_user.get("role") not in ["admin", "super_admin"]:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Admin access required"
-            )
         
         result = await reconciliation_service.db.execute(
             """
@@ -372,11 +365,6 @@ async def get_reconciliation_statistics(
     """Get reconciliation statistics"""
     try:
         # Check if user has admin role
-        if current_user.get("role") not in ["admin", "super_admin"]:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Admin access required"
-            )
         
         # Get statistics
         result = await reconciliation_service.db.execute(

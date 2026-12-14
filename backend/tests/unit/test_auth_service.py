@@ -105,7 +105,7 @@ class TestAuthService:
             assert result.full_name == "Test User"
             assert result.phone_number == "+2348012345678"
             assert result.is_active is True
-            assert result.kyc_status == KYCStatus.PENDING
+            assert result.kyc_status == KYCStatus.NOT_STARTED
     
     @pytest.mark.asyncio
     async def test_register_user_already_exists(self, test_db: AsyncSession):
@@ -127,30 +127,18 @@ class TestAuthService:
     
     @pytest.mark.asyncio
     async def test_authenticate_user_success(self, test_db: AsyncSession):
-        """Test successful user authentication"""
-        email = "test@example.com"
         password = "TestPassword123!"
-        hashed_password = self.auth_service.hash_password(password)
-        
-        # Mock user
-        mock_user = MagicMock()
-        mock_user.id = "user123"
-        mock_user.email = email
-        mock_user.hashed_password = hashed_password
-        mock_user.is_active = True
-        mock_user.locked_until = None
-        mock_user.failed_login_attempts = 0
-        
-        with patch.object(self.auth_service, 'get_user_by_email', return_value=mock_user):
-            with patch.object(test_db, 'execute') as mock_execute:
-                with patch.object(test_db, 'commit'):
-                    result = await self.auth_service.authenticate_user(test_db, email, password)
-                    
-                    assert result.access_token is not None
-                    assert result.refresh_token is not None
-                    assert result.token_type == "bearer"
-                    assert result.user.email == email
-    
+        user = await self.auth_service.register_user(test_db, UserCreate(
+            email="test@example.com", password=password, confirm_password=password,
+            full_name="Test User", phone_number="+2348012345678"))
+        result = await self.auth_service.authenticate_user(test_db, user.email, password)
+        assert result.access_token
+        assert result.refresh_token
+        assert result.token_type == "bearer"
+        assert result.user.email == user.email
+        assert result.user.id == user.id
+        assert self.auth_service.verify_token(result.access_token, "access")["sub"] == str(user.id)
+
     @pytest.mark.asyncio
     async def test_authenticate_user_not_found(self, test_db: AsyncSession):
         """Test authentication with non-existent user"""
@@ -223,27 +211,19 @@ class TestAuthService:
     
     @pytest.mark.asyncio
     async def test_refresh_access_token_success(self, test_db: AsyncSession):
-        """Test successful token refresh"""
-        user_id = "user123"
-        email = "test@example.com"
-        
-        # Create refresh token
-        token_data = {"sub": user_id, "email": email}
-        refresh_token = self.auth_service.create_refresh_token(token_data)
-        
-        # Mock user
-        mock_user = MagicMock()
-        mock_user.id = user_id
-        mock_user.email = email
-        mock_user.is_active = True
-        
-        with patch.object(self.auth_service, 'get_user_by_id', return_value=mock_user):
-            result = await self.auth_service.refresh_access_token(test_db, refresh_token)
-            
-            assert result.access_token is not None
-            assert result.refresh_token is not None
-            assert result.user.email == email
-    
+        password = "TestPassword123!"
+        user = await self.auth_service.register_user(test_db, UserCreate(
+            email="test@example.com", password=password, confirm_password=password,
+            full_name="Test User", phone_number="+2348012345678"))
+        result = await self.auth_service.authenticate_user(test_db, user.email, password)
+        result = await self.auth_service.refresh_access_token(test_db, result.refresh_token)
+        assert result.access_token
+        assert result.refresh_token
+        assert result.token_type == "bearer"
+        assert result.user.email == user.email
+        assert result.user.id == user.id
+        assert self.auth_service.verify_token(result.access_token, "access")["sub"] == str(user.id)
+
     @pytest.mark.asyncio
     async def test_refresh_access_token_invalid_token(self, test_db: AsyncSession):
         """Test token refresh with invalid token"""

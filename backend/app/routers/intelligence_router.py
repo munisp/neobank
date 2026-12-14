@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field
 
-from app.middleware.auth_middleware import get_current_user
+from app.middleware.auth import get_current_user
 from app.services.behavior_intelligence_service import behavior_intelligence_service as svc
 
 logger = logging.getLogger(__name__)
@@ -17,7 +17,7 @@ router = APIRouter(prefix="/intelligence", tags=["intelligence"])
 
 
 def _uid(user: dict) -> str:
-    return str(user.get("id") or user.get("sub"))
+    return str(user["user_id"])
 
 
 class ActionEvent(BaseModel):

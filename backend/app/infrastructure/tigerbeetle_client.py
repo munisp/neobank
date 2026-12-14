@@ -151,6 +151,11 @@ class TigerBeetleClient:
         return cls._instance
     
     def __init__(self):
+        # Unit tests must not contact a local ledger just because the SDK is installed.
+        if os.getenv("ENVIRONMENT") == "testing" and not (
+            os.getenv("TIGERBEETLE_ADDRESSES") or os.getenv("TIGERBEETLE_ADDRESS")
+        ):
+            return
         if self._client is None:
             self._initialize_client()
     

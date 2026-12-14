@@ -133,6 +133,7 @@ class TracingService:
         """Record an exception in the current span"""
         if span:
             span.record_exception(exception)
+            from opentelemetry import trace
             span.set_status(trace.Status(trace.StatusCode.ERROR, str(exception)))
     
     def get_current_trace_id(self) -> Optional[str]:

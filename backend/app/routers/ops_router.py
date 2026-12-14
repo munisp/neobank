@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
-from app.middleware.auth_middleware import get_current_user
+from app.middleware.auth import get_current_user
 from app.services.exception_triage_service import exception_triage_service as triage
 from app.services.model_lifecycle import model_registry
 from app.services.ops_copilot_service import ops_copilot_service as copilot
@@ -22,8 +22,8 @@ _ADMIN_ROLES = {"admin", "super_admin", "compliance_officer", "operations"}
 
 
 def _require_staff(user: dict) -> None:
-    role = (user.get("role") or "").lower()
-    if role not in _ADMIN_ROLES:
+    roles = user.get("roles")
+    if not isinstance(roles, list) or not any(isinstance(r, str) and r in _ADMIN_ROLES for r in roles):
         raise HTTPException(status_code=403, detail="staff role required")
 
 
@@ -63,7 +63,7 @@ class ModelModePayload(BaseModel):
 @router.post("/copilot/query")
 async def copilot_query(payload: CopilotQuery, user: dict = Depends(get_current_user)):
     _require_staff(user)
-    return await copilot.ask(str(user.get("id") or user.get("sub")),
+    return await copilot.ask(str(user["user_id"]),
                              payload.question, payload.context_names)
 
 
