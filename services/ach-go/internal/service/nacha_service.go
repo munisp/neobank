@@ -13,8 +13,8 @@ import (
 // to generate, validate and parse ACH files for the Python core.
 
 type EntryRequest struct {
-	TransactionCode   int    `json:"transaction_code"`   // 22=credit DDA, 27=debit DDA, ...
-	RoutingNumber     string `json:"routing_number"`     // 9 digits
+	TransactionCode   int    `json:"transaction_code"` // 22=credit DDA, 27=debit DDA, ...
+	RoutingNumber     string `json:"routing_number"`   // 9 digits
 	AccountNumber     string `json:"account_number"`
 	AmountCents       int64  `json:"amount_cents"`
 	Identification    string `json:"identification,omitempty"`
@@ -23,23 +23,23 @@ type EntryRequest struct {
 }
 
 type GenerateRequest struct {
-	SECCode             string         `json:"sec_code"` // PPD | CCD | WEB | TEL
-	CompanyName         string         `json:"company_name"`
-	CompanyID           string         `json:"company_id"`          // 10 chars
-	CompanyDescription  string         `json:"company_description"` // e.g. PAYROLL
-	EffectiveDate       string         `json:"effective_date"`      // YYMMDD or RFC3339
-	ServiceClassCode    int            `json:"service_class_code"`  // 200 mixed, 220 credits, 225 debits
-	Entries             []EntryRequest `json:"entries"`
+	SECCode            string         `json:"sec_code"` // PPD | CCD | WEB | TEL
+	CompanyName        string         `json:"company_name"`
+	CompanyID          string         `json:"company_id"`          // 10 chars
+	CompanyDescription string         `json:"company_description"` // e.g. PAYROLL
+	EffectiveDate      string         `json:"effective_date"`      // YYMMDD or RFC3339
+	ServiceClassCode   int            `json:"service_class_code"`  // 200 mixed, 220 credits, 225 debits
+	Entries            []EntryRequest `json:"entries"`
 }
 
 type GenerateResponse struct {
-	File          string   `json:"file"`
-	Valid         bool     `json:"valid"`
-	Errors        []string `json:"errors,omitempty"`
-	EntryCount    int      `json:"entry_count"`
-	TotalCredits  int64    `json:"total_credits"`
-	TotalDebits   int64    `json:"total_debits"`
-	TraceNumbers  []string `json:"trace_numbers"`
+	File         string   `json:"file"`
+	Valid        bool     `json:"valid"`
+	Errors       []string `json:"errors,omitempty"`
+	EntryCount   int      `json:"entry_count"`
+	TotalCredits int64    `json:"total_credits"`
+	TotalDebits  int64    `json:"total_debits"`
+	TraceNumbers []string `json:"trace_numbers"`
 }
 
 type ParsedReturn struct {
@@ -94,9 +94,12 @@ func (s *NachaService) Generate(req GenerateRequest) (*GenerateResponse, error) 
 		req.SECCode = ach.PPD
 	}
 	if req.ServiceClassCode == 0 {
-		req.ServiceClassCode = ach.MixedCreditsAndDebits
+		req.ServiceClassCode = ach.MixedDebitsAndCredits
 	}
 
+	if len(s.immediateOrigin) != 9 || strings.Trim(s.immediateOrigin, "0123456789") != "" {
+		return nil, fmt.Errorf("origin must contain nine digits")
+	}
 	file := ach.NewFile()
 	fh := ach.NewFileHeader()
 	fh.ImmediateDestination = s.immediateDestination
@@ -124,30 +127,32 @@ func (s *NachaService) Generate(req GenerateRequest) (*GenerateResponse, error) 
 
 	resp := &GenerateResponse{}
 	for i, e := range req.Entries {
+		if len(e.RoutingNumber) != 9 || strings.Trim(e.RoutingNumber, "0123456789") != "" {
+			return nil, fmt.Errorf("entry %d: invalid routing number", i+1)
+		}
+		if e.AmountCents < 0 || e.AmountCents > 9999999999 || int64(int(e.AmountCents)) != e.AmountCents {
+			return nil, fmt.Errorf("entry %d: invalid amount", i+1)
+		}
 		ed := ach.NewEntryDetail()
 		ed.TransactionCode = e.TransactionCode
 		ed.RDFIIdentification = e.RoutingNumber[:8]
 		ed.CheckDigit = e.RoutingNumber[8:9]
 		ed.DFIAccountNumber = e.AccountNumber
-		ed.Amount = e.AmountCents
+		ed.Amount = int(e.AmountCents)
 		ed.IdentificationNumber = e.Identification
 		ed.IndividualName = e.RecipientName
 		ed.DiscretionaryData = e.DiscretionaryData
 		ed.SetTraceNumber(bh.ODFIIdentification, i+1)
 		batch.AddEntry(ed)
 		resp.TraceNumbers = append(resp.TraceNumbers, ed.TraceNumber)
-		if ed.TransactionCode >= 20 && ed.TransactionCode <= 29 {
-			resp.TotalCredits += e.AmountCents
-		} else {
-			resp.TotalDebits += e.AmountCents
-		}
 	}
-
-	if err := batch.Build(); err != nil {
+	if err := batch.Create(); err != nil {
 		return nil, fmt.Errorf("batch build: %w", err)
 	}
+	resp.TotalCredits = int64(batch.GetControl().TotalCreditEntryDollarAmount)
+	resp.TotalDebits = int64(batch.GetControl().TotalDebitEntryDollarAmount)
 	file.AddBatch(batch)
-	if err := file.Build(); err != nil {
+	if err := file.Create(); err != nil {
 		return nil, fmt.Errorf("file build: %w", err)
 	}
 
@@ -174,7 +179,7 @@ func (s *NachaService) Validate(content string) (*ParseResponse, error) {
 	if err != nil {
 		return &ParseResponse{Valid: false, Errors: []string{err.Error()}}, nil
 	}
-	resp := s.describe(file)
+	resp := s.describe(&file)
 	if err := file.Validate(); err != nil {
 		resp.Valid = false
 		resp.Errors = append(resp.Errors, err.Error())
@@ -191,7 +196,7 @@ func (s *NachaService) Parse(content string) (*ParseResponse, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parse: %w", err)
 	}
-	return s.describe(file), nil
+	return s.describe(&file), nil
 }
 
 func (s *NachaService) describe(file *ach.File) *ParseResponse {
@@ -200,13 +205,10 @@ func (s *NachaService) describe(file *ach.File) *ParseResponse {
 		resp.Batches++
 		entries := b.GetEntries()
 		resp.Entries += len(entries)
+		resp.TotalCreds += int64(b.GetControl().TotalCreditEntryDollarAmount)
+		resp.TotalDebs += int64(b.GetControl().TotalDebitEntryDollarAmount)
 		for _, ed := range entries {
-			if ed.TransactionCode >= 20 && ed.TransactionCode <= 29 {
-				resp.TotalCreds += ed.Amount
-			} else {
-				resp.TotalDebs += ed.Amount
-			}
-			if a99 := ed.GetAddenda99(); a99 != nil {
+			if a99 := ed.Addenda99; a99 != nil {
 				reason := ""
 				if rc := ach.LookupReturnCode(a99.ReturnCode); rc != nil {
 					reason = rc.Description
@@ -215,7 +217,7 @@ func (s *NachaService) describe(file *ach.File) *ParseResponse {
 					TraceNumber:   a99.OriginalTrace,
 					ReturnCode:    a99.ReturnCode,
 					Reason:        reason,
-					AmountCents:   ed.Amount,
+					AmountCents:   int64(ed.Amount),
 					AccountNumber: ed.DFIAccountNumber,
 				})
 			}
