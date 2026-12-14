@@ -39,6 +39,22 @@ async def verify(migration_only=False):
             assert ledger.create_transfer(301,101,102,1234,7,1) is None
             assert ledger.create_transfer(301,101,102,1234,7,1) is not None
             assert ledger.lookup_account(102).credits_posted == 1234
+            # Independent accounts keep the original reconciliation fixture unchanged.
+            assert ledger.create_account(201, 7, 2)
+            assert ledger.create_account(202, 7, 1)
+            for hold, capture, expected in [(401, 0, 500), (403, 125, 625), (405, None, 625)]:
+                assert ledger.create_pending_transfer(hold, 201, 202, 500, 7, 1) is None
+                assert ledger.lookup_account(201).debits_pending == 500
+                assert ledger.lookup_account(202).credits_pending == 500
+                if capture is None:
+                    assert ledger.void_pending_transfer(hold + 1, hold) is None
+                else:
+                    assert ledger.post_pending_transfer(hold + 1, hold, capture) is None
+                assert ledger.post_pending_transfer(hold + 10, hold) is not None
+                debit, credit = ledger.lookup_account(201), ledger.lookup_account(202)
+                assert debit.debits_pending == credit.credits_pending == 0
+                assert debit.debits_posted == credit.credits_posted == expected
+            print("Full and partial capture, void and repeat resolution passed", flush=True)
             await conn.execute("CREATE TABLE accounts(id uuid primary key, currency text,balance numeric,tigerbeetle_account_id text)")
             account = uuid4()
             await conn.execute("INSERT INTO accounts VALUES ($1,'STN',12.34,'102')",account)

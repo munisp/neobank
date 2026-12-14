@@ -217,11 +217,23 @@ class TigerBeetleClient:
     
     def to_cents(self, amount: Decimal) -> int:
         """Convert decimal amount to cents (TigerBeetle uses integers)"""
-        return int(amount * 100)
+        if isinstance(amount, int) and not isinstance(amount, bool):
+            amount = Decimal(amount)
+        if not isinstance(amount, Decimal) or not amount.is_finite():
+            raise ValueError("Finite decimal amount required")
+        if amount.is_zero():
+            return 0
+        if not -2 <= amount.adjusted() <= 36:
+            raise ValueError("Amount outside cent range")
+        numerator, denominator = amount.as_integer_ratio()
+        cents, fraction = divmod(numerator * 100, denominator)
+        if fraction or abs(cents) >= 1 << 128:
+            raise ValueError("Amount must fit exact ledger cents")
+        return cents
     
     def from_cents(self, cents: int) -> Decimal:
         """Convert cents to decimal amount"""
-        return Decimal(cents) / 100
+        return Decimal(f"{cents}e-2")
     
     def create_account(
         self,
@@ -433,6 +445,8 @@ class TigerBeetleClient:
         - Escrow holds
         - ACH with potential returns
         """
+        if type(amount) is not int or not 0 < amount < (1 << 128) - 1:
+            return "Invalid reservation amount"
         return self.create_transfer(
             transfer_id=transfer_id,
             debit_account_id=debit_account_id,
@@ -442,7 +456,7 @@ class TigerBeetleClient:
             code=code,
             flags=TransferFlags.PENDING,
             timeout=timeout_seconds,
-            user_data_64=user_data
+            user_data=user_data
         )
     
     def post_pending_transfer(
@@ -459,6 +473,11 @@ class TigerBeetleClient:
             pending_transfer_id: ID of the pending transfer to post
             amount: Amount to post (0 = full amount, or partial capture)
         """
+        if type(amount) is not int or not 0 <= amount < (1 << 128) - 1:
+            return "Invalid capture amount"
+        # Preserve this adapter's zero-for-full contract on TigerBeetle >= 0.16.
+        if amount == 0:
+            amount = (1 << 128) - 1
         try:
             transfer = Transfer(
                 id=post_transfer_id,
