@@ -1,0 +1,73 @@
+"""Disposable loopback migration and posted-balance acceptance. Run from backend."""
+import asyncio
+import os
+from pathlib import Path
+import sys
+from uuid import uuid4
+import asyncpg
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
+
+URL = "postgresql://postgres:fixture@127.0.0.1:54949/postgres"
+MIGRATION = Path(__file__).resolve().parents[1] / "database/migrations/001_create_event_store.sql"
+
+
+async def verify(migration_only=False):
+    if os.environ.get("ENVIRONMENT") != "testing":
+        raise RuntimeError("Disposable fixture required")
+    schema = "check_" + uuid4().hex
+    conn = await asyncpg.connect(URL)
+    await conn.execute(f"CREATE SCHEMA {schema}")
+    try:
+        await conn.execute(f"SET search_path TO {schema}")
+        async with conn.transaction():
+            await conn.execute(MIGRATION.read_text())
+            assert await conn.fetchval("SELECT get_next_version('fixture')") == 1
+            assert await conn.fetchval("SELECT cleanup_expired_idempotency_keys()") == 0
+            assert await conn.fetchval("SELECT count(*) FROM information_schema.tables WHERE table_schema=$1",schema) == 8
+        print("Full 001 event-store migration passed",flush=True)
+        if migration_only:
+            return
+        if os.getenv("TIGERBEETLE_ADDRESSES") != "127.0.0.1:3902" or os.getenv("TIGERBEETLE_CLUSTER_ID") != "0":
+            raise RuntimeError("Dedicated loopback test ledger required")
+        from app.infrastructure.tigerbeetle_client import tigerbeetle_client as ledger
+        from app.services.posted_balances import compare, LedgerUnavailable
+        engine = create_async_engine(URL.replace("postgresql:", "postgresql+asyncpg:"), connect_args={"server_settings":{"search_path":schema}})
+        try:
+            assert ledger.create_account(101,7,2)
+            assert ledger.create_account(102,7,1)
+            assert ledger.create_transfer(301,101,102,1234,7,1) is None
+            assert ledger.create_transfer(301,101,102,1234,7,1) is not None
+            assert ledger.lookup_account(102).credits_posted == 1234
+            await conn.execute("CREATE TABLE accounts(id uuid primary key, currency text,balance numeric,tigerbeetle_account_id text)")
+            account = uuid4()
+            await conn.execute("INSERT INTO accounts VALUES ($1,'STN',12.34,'102')",account)
+            os.environ["RECONCILIATION_LEDGERS"] = '{"STN":{"ledger":7,"digits":2}}'
+            async with AsyncSession(engine) as db:
+                await compare(db,[account],"fixture")
+                await db.commit()
+                assert await conn.fetchval("SELECT discrepancies_found FROM reconciliation_runs") == 0
+                await conn.execute("UPDATE accounts SET balance=12.35")
+                await compare(db,[account],"fixture")
+                await db.commit()
+                assert await conn.fetchval("SELECT count(*) FROM discrepancies WHERE status='MANUAL_REVIEW' AND difference=0.01") == 1
+                assert await conn.fetchval("SELECT balance=12.35 FROM accounts")
+                await conn.execute("UPDATE accounts SET tigerbeetle_account_id='103'")
+                try:
+                    await compare(db,[account],"fixture")
+                except LedgerUnavailable:
+                    await db.rollback()
+                else:
+                    raise AssertionError("Missing ledger account was accepted")
+                assert await conn.fetchval("SELECT count(*) FROM reconciliation_runs") == 2
+            print("Live STN transfer, replay, reconciliation, discrepancy and missing-account checks passed")
+        finally:
+            await engine.dispose()
+            ledger.client.close()
+    finally:
+        await conn.execute(f"DROP SCHEMA {schema} CASCADE")
+        await conn.close()
+
+
+if __name__ == "__main__":
+    asyncio.run(verify(sys.argv[1:] == ["--migration-only"]))

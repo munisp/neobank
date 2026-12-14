@@ -15,11 +15,18 @@ from typing import Optional, List, Dict, Any, Tuple
 from decimal import Decimal
 from uuid import UUID
 import structlog
-# tigerbeetle >= 0.16 renamed the sync client; keep a stable `Client` alias.
-try:
-    from tigerbeetle import Client, Account, Transfer, AccountFlags, TransferFlags
-except ImportError:  # new API
-    from tigerbeetle import ClientSync as Client, Account, Transfer, AccountFlags, TransferFlags
+from tigerbeetle import (
+    ClientSync as Client, Account, Transfer, AccountFlags, TransferFlags,
+    CreateAccountStatus, CreateTransferStatus,
+)
+
+
+def _failures(results, count, success):
+    """The 0.18 SDK returns one status per input, including successful writes."""
+    if len(results) != count:
+        raise RuntimeError("Incomplete ledger write response")
+    return [item for item in results if item.status is not success]
+
 
 logger = structlog.get_logger(__name__)
 
@@ -234,7 +241,7 @@ class TigerBeetleClient:
                 user_data_64=user_data
             )
             
-            results = self.client.create_accounts([account])
+            results = _failures(self.client.create_accounts([account]), 1, CreateAccountStatus.CREATED)
             
             if results:
                 logger.error("Account creation failed", 
@@ -254,7 +261,7 @@ class TigerBeetleClient:
     def create_accounts_batch(self, accounts: List[Account]) -> List:
         """Create multiple accounts in batch"""
         try:
-            results = self.client.create_accounts(accounts)
+            results = _failures(self.client.create_accounts(accounts), len(accounts), CreateAccountStatus.CREATED)
             
             if results:
                 logger.warning("Some accounts failed to create", 
@@ -299,7 +306,7 @@ class TigerBeetleClient:
                 timestamp=0
             )
             
-            results = self.client.create_transfers([transfer])
+            results = _failures(self.client.create_transfers([transfer]), 1, CreateTransferStatus.CREATED)
             
             if results:
                 error_msg = str(results[0])
@@ -323,7 +330,7 @@ class TigerBeetleClient:
     def create_transfers_batch(self, transfers: List[Transfer]) -> List:
         """Create multiple linked transfers atomically"""
         try:
-            results = self.client.create_transfers(transfers)
+            results = _failures(self.client.create_transfers(transfers), len(transfers), CreateTransferStatus.CREATED)
             
             if results:
                 logger.error("Batch transfer failed", 
@@ -465,7 +472,7 @@ class TigerBeetleClient:
                 timestamp=0
             )
             
-            results = self.client.create_transfers([transfer])
+            results = _failures(self.client.create_transfers([transfer]), 1, CreateTransferStatus.CREATED)
             
             if results:
                 error_msg = str(results[0])
@@ -506,7 +513,7 @@ class TigerBeetleClient:
                 timestamp=0
             )
             
-            results = self.client.create_transfers([transfer])
+            results = _failures(self.client.create_transfers([transfer]), 1, CreateTransferStatus.CREATED)
             
             if results:
                 error_msg = str(results[0])
@@ -556,7 +563,7 @@ class TigerBeetleClient:
                     timestamp=0
                 ))
             
-            results = self.client.create_transfers(tb_transfers)
+            results = _failures(self.client.create_transfers(tb_transfers), len(tb_transfers), CreateTransferStatus.CREATED)
             
             if results:
                 error_msg = f"Linked transfers failed: {[str(r) for r in results]}"

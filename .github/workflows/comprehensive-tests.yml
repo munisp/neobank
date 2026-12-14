@@ -564,3 +564,41 @@ jobs:
         run: |
           echo "Some tests failed. Please check the individual job logs."
           exit 1
+
+  ledger-acceptance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env: {POSTGRES_PASSWORD: fixture, POSTGRES_DB: postgres}
+        ports: ['54949:5432']
+        options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with: {python-version: '3.11'}
+      - name: Exercise the migration and a real disposable ledger
+        working-directory: backend
+        env:
+          ENVIRONMENT: testing
+          TIGERBEETLE_ADDRESSES: '127.0.0.1:3902'
+          TIGERBEETLE_CLUSTER_ID: '0'
+        run: |
+          set -euo pipefail
+          python -m pip install tigerbeetle==0.18.1 structlog==23.2.0 sqlalchemy==2.0.23 asyncpg==0.29.0
+          tmp="$(mktemp -d)"
+          curl --fail --silent --show-error --location --retry 2 --proto '=https' --proto-redir '=https' https://github.com/tigerbeetle/tigerbeetle/releases/download/0.18.1/tigerbeetle-x86_64-linux.zip -o "$tmp/ledger.zip"
+          echo "9e8f2cd6e0e4b80a846caf73ec3e881cc3dae92f1196e136caab358124d29a49  $tmp/ledger.zip" | sha256sum --check
+          unzip -q "$tmp/ledger.zip" tigerbeetle -d "$tmp"
+          chmod 700 "$tmp/tigerbeetle"
+          "$tmp/tigerbeetle" format --cluster=0 --replica=0 --replica-count=1 --development "$tmp/fixture.tigerbeetle"
+          "$tmp/tigerbeetle" start --addresses=127.0.0.1:3902 --development --cache-grid=64MiB "$tmp/fixture.tigerbeetle" &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          sleep 2
+          kill -0 "$pid"
+          PYTHONPATH=. timeout -k 5s 90s python tools/ledger_acceptance.py
